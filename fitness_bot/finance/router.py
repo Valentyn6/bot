@@ -476,7 +476,6 @@ async def show_spending_chart(callback: CallbackQuery, state: FSMContext, curren
     try:
         await send_graph(
             callback,
-            state,
             path,
             f"expenses_{currency_code}.png",
             f"📊 Витрати за поточний місяць · {currency_label(currency_code)}",

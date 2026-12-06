@@ -482,7 +482,7 @@ async def send_progress_chart(callback: CallbackQuery, state: FSMContext, pid: i
         return
     path = exercise_progress_chart(rows, exercise_name)
     try:
-        await send_graph(callback, state, path, "exercise-progress.png", f"📈 Прогрес за 30 днів: {exercise_name}", as_photo=True)
+        await send_graph(callback, path, "exercise-progress.png", f"📈 Прогрес за 30 днів: {exercise_name}", as_photo=True)
     finally:
         path.unlink(missing_ok=True)
     await callback.answer()

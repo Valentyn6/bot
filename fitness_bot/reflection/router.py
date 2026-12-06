@@ -263,13 +263,23 @@ async def reflection_week_view(callback: CallbackQuery, state: FSMContext) -> No
     await callback.answer()
 
 
+async def _delete_answer_message(message: Message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        # Continue the reflection even when Telegram does not allow deletion.
+        pass
+
+
 def _steps(kind: str, expanded: bool = False):
     if kind == "daily":
         return DAILY_STEPS if expanded else DAILY_QUICK_STEPS
     return WEEKLY_STEPS
 
 
-async def _prompt(message: Message, state: FSMContext, index: int, edit: bool = False) -> None:
+async def _prompt(
+    message: Message, state: FSMContext, index: int, edit: bool = False, notice: str = "",
+) -> None:
     data = await state.get_data()
     steps = _steps(data["kind"], data.get("expanded", False))
     key, question, step_type = steps[index]
@@ -291,6 +301,8 @@ async def _prompt(message: Message, state: FSMContext, index: int, edit: bool = 
         if index == 0:
             warning = "\nПісля завершення пропущені поля буде очищено. Якщо скасувати, попередня рефлексія залишиться." if data["had_existing"] else "\nНезавершений запис не збережеться."
     text = f"{header}\nКрок {index + 1} із {len(steps)}\n\n{question}\n\nВідповідь необов’язкова — можна пропустити.{warning}"
+    if notice:
+        text += f"\n\n⚠️ {notice}"
     if step_type == "rating":
         labels = MOOD_LABELS if key == "mood" else ENERGY_LABELS
         scale = "1 — дуже низький, 5 — дуже високий." if key == "energy" else "1 — дуже поганий, 5 — дуже хороший."
@@ -449,18 +461,22 @@ async def reflection_answer(message: Message, state: FSMContext) -> None:
     if not await _allowed(message):
         return
     value = (message.text or "").strip()
+    data = await state.get_data()
+    index = int(data.get("index", 0))
     if not value:
-        await message.answer("Надішли текстову відповідь або натисни «Пропустити».")
+        await _delete_answer_message(message)
+        await _prompt(message, state, index, edit=True, notice="Надішли текстову відповідь або натисни «Пропустити».")
         return
     if len(value) > MAX_ANSWER_LENGTH:
-        await message.answer(f"Відповідь задовга. Скороти її до {MAX_ANSWER_LENGTH} символів.")
+        await _delete_answer_message(message)
+        await _prompt(message, state, index, edit=True, notice=f"Відповідь задовга. Скороти її до {MAX_ANSWER_LENGTH} символів.")
         return
-    data = await state.get_data()
-    index = int(data["index"])
     steps = _steps(data["kind"], data.get("expanded", False))
     if index >= len(steps) or steps[index][2] != "text":
-        await message.answer("Спочатку обери оцінку кнопкою або пропусти цей крок.")
+        await _delete_answer_message(message)
+        await _prompt(message, state, index, edit=True, notice="Спочатку обери оцінку кнопкою або пропусти цей крок.")
         return
+    await _delete_answer_message(message)
     answers = dict(data["answers"])
     answers[steps[index][0]] = value
     index += 1

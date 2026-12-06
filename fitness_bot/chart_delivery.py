@@ -3,41 +3,31 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery
 
 
 logger = logging.getLogger(__name__)
-LAST_GRAPH_CHAT_KEY = "_last_graph_chat_id"
-LAST_GRAPH_MESSAGE_KEY = "_last_graph_message_id"
+_LAST_GRAPH_BY_CHAT: dict[tuple[int, int], tuple[int, int]] = {}
 
 
 async def send_graph(
     callback: CallbackQuery,
-    state: FSMContext,
     path: Path,
     filename: str,
     caption: str,
     *,
     as_photo: bool = False,
 ) -> None:
-    """Send a chart and remove the user's previously sent chart, if any."""
-    previous = await state.get_data()
+    """Send a chart and remove the last chart in this chat, even across FSM resets."""
+    key = (callback.bot.id, callback.message.chat.id)
+    old_chat_id, old_message_id = _LAST_GRAPH_BY_CHAT.get(key, (None, None))
     file = BufferedInputFile(path.read_bytes(), filename=filename)
     if as_photo:
         sent = await callback.message.answer_photo(file, caption=caption)
     else:
         sent = await callback.message.answer_document(file, caption=caption)
 
-    await state.update_data(
-        **{
-            LAST_GRAPH_CHAT_KEY: sent.chat.id,
-            LAST_GRAPH_MESSAGE_KEY: sent.message_id,
-        }
-    )
-
-    old_chat_id = previous.get(LAST_GRAPH_CHAT_KEY)
-    old_message_id = previous.get(LAST_GRAPH_MESSAGE_KEY)
+    _LAST_GRAPH_BY_CHAT[key] = (sent.chat.id, sent.message_id)
     if old_chat_id and old_message_id:
         try:
             await callback.bot.delete_message(chat_id=old_chat_id, message_id=old_message_id)
