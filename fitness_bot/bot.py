@@ -3872,7 +3872,7 @@ async def chart_selected(callback: CallbackQuery, state: FSMContext) -> None:
         title = f"🏃 Графік: {chart_title.casefold()} · останні 30 днів"
         filename = f"{field}.png"
     try:
-        await send_graph(callback, db, path, filename, title)
+        await send_graph(callback, db, path, filename, title, as_photo=True)
     finally:
         path.unlink(missing_ok=True)
     await callback.answer()
