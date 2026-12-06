@@ -1228,9 +1228,11 @@ def custom_nutrition_week_day_screen(plan_id: int, day: dict):
         f"<b>Разом:</b> {float(totals.get('calories', 0)):.0f} ккал · Б {float(totals.get('protein', 0)):.1f} г · Ж {float(totals.get('fat', 0)):.1f} г · В {float(totals.get('carbs', 0)):.1f} г",
     ))
     rows = []
-    if current == local_today() and not day.get("applied"):
-        rows.append([("✅ Додати до раціону за сьогодні", f"nutrition:auto:week:apply:{plan_id}:{current.isoformat()}")])
-    if current >= local_today() and not day.get("applied"):
+    if current == local_today():
+        if not day.get("applied"):
+            rows.append([("✅ Додати до раціону за сьогодні", f"nutrition:auto:week:apply:{plan_id}:{current.isoformat()}")])
+        rows.append([("🔄 Перегенерувати меню на сьогодні", f"nutrition:auto:week:regenerate:{plan_id}:{current.isoformat()}")])
+    elif current > local_today() and not day.get("applied"):
         rows.append([("🔄 Перегенерувати цей день", f"nutrition:auto:week:regenerate:{plan_id}:{current.isoformat()}")])
     rows.append([("← До плану на 7 днів", f"nutrition:auto:week:view:{plan_id}")])
     return "\n".join(lines), buttons(rows)
@@ -1349,8 +1351,9 @@ async def nutrition_auto_week_regenerate_day(callback: CallbackQuery) -> None:
         return
     profile, plan_row, days, day = payload
     plan_date = date.fromisoformat(day_text)
-    if plan_date < local_today() or day.get("applied"):
-        await callback.answer("Минулі або вже додані дні не змінюються.", show_alert=True)
+    today = local_today()
+    if plan_date < today or (plan_date > today and day.get("applied")):
+        await callback.answer("Минулі або вже додані майбутні дні не змінюються.", show_alert=True)
         return
     await callback.answer("Перегенеровую день…")
     result, targets, warning, _, diet_type = await generate_custom_nutrition_day(
