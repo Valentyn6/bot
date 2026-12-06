@@ -2290,7 +2290,7 @@ async def home_callback(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     if await access_denied(callback):
         return
-    await remove_last_graph(callback.bot, callback.message.chat.id)
+    await remove_last_graph(callback.bot, db, callback.from_user.id)
     await callback.message.edit_text(main_text(), reply_markup=await home_markup(callback.from_user.id), parse_mode="HTML")
     await callback.answer()
 
@@ -3872,7 +3872,7 @@ async def chart_selected(callback: CallbackQuery, state: FSMContext) -> None:
         title = f"🏃 Графік: {chart_title.casefold()} · останні 30 днів"
         filename = f"{field}.png"
     try:
-        await send_graph(callback, path, filename, title)
+        await send_graph(callback, db, path, filename, title)
     finally:
         path.unlink(missing_ok=True)
     await callback.answer()

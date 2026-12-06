@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     last_daily_summary_date TEXT,
     FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS bot_chat_message_refs (
+    telegram_id INTEGER NOT NULL,
+    purpose TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(telegram_id, purpose),
+    FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS bot_backup_settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     frequency TEXT NOT NULL DEFAULT 'off',
@@ -1896,6 +1905,28 @@ class Database:
             "SELECT * FROM user_preferences WHERE telegram_id=?",
             (telegram_id,),
         )).fetchone()
+
+    async def save_chat_message_ref(self, telegram_id: int, purpose: str, chat_id: int, message_id: int) -> None:
+        await self._db().execute(
+            "INSERT INTO bot_chat_message_refs(telegram_id, purpose, chat_id, message_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(telegram_id, purpose) DO UPDATE SET "
+            "chat_id=excluded.chat_id, message_id=excluded.message_id, updated_at=excluded.updated_at",
+            (telegram_id, purpose, chat_id, message_id, datetime.now().isoformat(timespec="seconds")),
+        )
+        await self._db().commit()
+
+    async def chat_message_ref(self, telegram_id: int, purpose: str) -> aiosqlite.Row | None:
+        return await (await self._db().execute(
+            "SELECT chat_id, message_id FROM bot_chat_message_refs WHERE telegram_id=? AND purpose=?",
+            (telegram_id, purpose),
+        )).fetchone()
+
+    async def delete_chat_message_ref(self, telegram_id: int, purpose: str) -> None:
+        await self._db().execute(
+            "DELETE FROM bot_chat_message_refs WHERE telegram_id=? AND purpose=?",
+            (telegram_id, purpose),
+        )
+        await self._db().commit()
 
     async def set_daily_summary_time(self, telegram_id: int, time_value: str | None) -> None:
         await self._db().execute(

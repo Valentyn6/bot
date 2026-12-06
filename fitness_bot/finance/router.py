@@ -289,7 +289,7 @@ async def allowed(event: Message | CallbackQuery) -> bool:
 async def finance_menu(callback: CallbackQuery) -> None:
     if not await allowed(callback):
         return
-    await remove_last_graph(callback.bot, callback.message.chat.id)
+    await remove_last_graph(callback.bot, _db, callback.from_user.id)  # type: ignore[arg-type]
     stored = await _db.monobank_account(callback.from_user.id)  # type: ignore[union-attr]
     if not stored:
         await callback.message.edit_text(
@@ -477,6 +477,7 @@ async def show_spending_chart(callback: CallbackQuery, state: FSMContext, curren
     try:
         await send_graph(
             callback,
+            _db,  # type: ignore[arg-type]
             path,
             f"expenses_{currency_code}.png",
             f"📊 Витрати за поточний місяць · {currency_label(currency_code)}",
