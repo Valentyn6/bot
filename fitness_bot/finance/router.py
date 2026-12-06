@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from ..calculations import parse_number
 from ..charts import expense_category_chart
-from ..chart_delivery import send_graph
+from ..chart_delivery import remove_last_graph, send_graph
 from ..db import Database
 from .service import FinanceService
 from .states import BudgetFlow, CardAliasFlow, CashFlow, CustomCategoryFlow, FinanceTokenFlow
@@ -289,6 +289,7 @@ async def allowed(event: Message | CallbackQuery) -> bool:
 async def finance_menu(callback: CallbackQuery) -> None:
     if not await allowed(callback):
         return
+    await remove_last_graph(callback.bot, callback.message.chat.id)
     stored = await _db.monobank_account(callback.from_user.id)  # type: ignore[union-attr]
     if not stored:
         await callback.message.edit_text(

@@ -10,6 +10,19 @@ logger = logging.getLogger(__name__)
 _LAST_GRAPH_BY_CHAT: dict[tuple[int, int], tuple[int, int]] = {}
 
 
+async def remove_last_graph(bot, chat_id: int) -> None:
+    """Delete the active graph when the user navigates away from chart screens."""
+    key = (bot.id, chat_id)
+    previous = _LAST_GRAPH_BY_CHAT.pop(key, None)
+    if not previous:
+        return
+    old_chat_id, old_message_id = previous
+    try:
+        await bot.delete_message(chat_id=old_chat_id, message_id=old_message_id)
+    except Exception:
+        logger.info("Could not remove chart message %s on navigation", old_message_id, exc_info=True)
+
+
 async def send_graph(
     callback: CallbackQuery,
     path: Path,

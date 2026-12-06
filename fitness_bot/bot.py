@@ -27,7 +27,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from .calculations import calculate_targets, food_totals, is_profile_training_day, is_training_day, normalize_date, parse_number, weekly_activity, weekly_activity_by_day_type, weight_stats
 from .charts import activity_chart, weight_chart
-from .chart_delivery import send_graph
+from .chart_delivery import remove_last_graph, send_graph
 from .config import Settings
 from .db import Database
 from .backup import BackupError, make_backup_archive, read_backup_archive
@@ -2290,6 +2290,7 @@ async def home_callback(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     if await access_denied(callback):
         return
+    await remove_last_graph(callback.bot, callback.message.chat.id)
     await callback.message.edit_text(main_text(), reply_markup=await home_markup(callback.from_user.id), parse_mode="HTML")
     await callback.answer()
 
