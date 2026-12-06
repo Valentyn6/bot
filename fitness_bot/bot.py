@@ -1074,7 +1074,9 @@ async def nutrition_auto_bounds_received(message: Message, state: FSMContext) ->
     await message.answer("✅ Межі порції збережено.", reply_markup=buttons([[('← До порцій', f"nutrition:auto:bounds:{rule['meal_id']}")]]))
 
 
-async def generate_custom_nutrition_day(profile, owner_id: int, plan_date: date):
+async def generate_custom_nutrition_day(
+    profile, owner_id: int, plan_date: date, *, data_as_of_date: date | None = None,
+):
     meals = await db.nutrition_auto_meals(profile["id"])
     rows = [row for row in await db.nutrition_auto_rules(profile["id"], owner_id) if row["enabled"]]
     grouped: dict[int, dict[str, Any]] = {}
@@ -1100,7 +1102,9 @@ async def generate_custom_nutrition_day(profile, owner_id: int, plan_date: date)
     ]
     activity = await db.activity_on_date(profile["id"], plan_date.isoformat())
     diet_type = DIET_TRAINING if is_profile_training_day(profile, activity, plan_date) else DIET_REST
-    weight, activity_average, warning = await source_values(profile, diet_type, plan_date)
+    weight, activity_average, warning = await source_values(
+        profile, diet_type, data_as_of_date or plan_date,
+    )
     calculated = calculate_targets(profile, weight, activity_average)
     targets = {
         "calories": float(calculated["total"]), "protein": float(calculated["protein"]),
@@ -1153,7 +1157,7 @@ async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
             continue
         activity = await db.activity_on_date(profile["id"], plan_date.isoformat())
         diet_type = DIET_TRAINING if is_profile_training_day(profile, activity, plan_date) else DIET_REST
-        weight, activity_average, _ = await source_values(profile, diet_type, plan_date)
+        weight, activity_average, _ = await source_values(profile, diet_type, today)
         calculated = calculate_targets(profile, weight, activity_average)
         targets = {
             "calories": float(calculated["total"]), "protein": float(calculated["protein"]),
@@ -1163,7 +1167,9 @@ async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
         settings_changed = old.get("settings_hash") != settings_hash
         if not settings_changed and diet_type == old["diet_type"] and all(abs(targets[key] - float(old_targets.get(key, 0))) < 0.5 for key in targets):
             continue
-        result, targets, warning, meals, diet_type = await generate_custom_nutrition_day(profile, owner_id, plan_date)
+        result, targets, warning, meals, diet_type = await generate_custom_nutrition_day(
+            profile, owner_id, plan_date, data_as_of_date=today,
+        )
         if result.status not in {"optimal", "feasible"} or not result.items or not result.totals:
             logging.warning("Could not refresh custom nutrition plan for profile %s on %s: %s", profile["id"], plan_date, result.message)
             continue
@@ -1252,7 +1258,9 @@ async def nutrition_auto_week_generate(callback: CallbackQuery) -> None:
             days.append(previous)
             continue
         try:
-            result, targets, warning, _, diet_type = await generate_custom_nutrition_day(profile, owner_id, plan_date)
+            result, targets, warning, _, diet_type = await generate_custom_nutrition_day(
+                profile, owner_id, plan_date, data_as_of_date=start,
+            )
         except (ValueError, KeyError) as exc:
             await callback.message.edit_text(f"⚠️ Не вдалося скласти меню на {plan_date.strftime('%d.%m')}: {escape(str(exc))}", reply_markup=buttons([[('📐 Налаштування', 'nutrition:auto:menu')]]))
             return
@@ -1345,7 +1353,9 @@ async def nutrition_auto_week_regenerate_day(callback: CallbackQuery) -> None:
         await callback.answer("Минулі або вже додані дні не змінюються.", show_alert=True)
         return
     await callback.answer("Перегенеровую день…")
-    result, targets, warning, _, diet_type = await generate_custom_nutrition_day(profile, await db.food_owner(callback.from_user.id), plan_date)
+    result, targets, warning, _, diet_type = await generate_custom_nutrition_day(
+        profile, await db.food_owner(callback.from_user.id), plan_date, data_as_of_date=local_today(),
+    )
     if result.status not in {"optimal", "feasible"} or not result.items or not result.totals:
         await callback.answer(result.message or "Не вдалося скласти меню.", show_alert=True)
         return
@@ -1859,12 +1869,68 @@ async def nutrition_plan_apply(callback: CallbackQuery) -> None:
         return
     draft = await db.nutrition_plan_draft(profile["id"], draft_id)
     diet_type = draft["diet_type"]
+    if profile["diet_mode"] == "auto":
+        try:
+            await sync_applied_auto_day_with_week(profile, callback.from_user.id, draft)
+        except Exception:
+            logging.exception(
+                "Could not sync applied auto menu %s with weekly plan for profile %s",
+                draft_id, profile["id"],
+            )
     text, markup = await food_screen(callback.from_user.id, diet_type)
     await callback.message.edit_text(
         "✅ Новий план записано замість попереднього згенерованого меню на цей день. Ручні записи збережено. Перевірте раціон і за потреби змініть порції.\n\n" + text,
         reply_markup=markup,
     )
     await callback.answer("Раціон оновлено.")
+
+
+async def sync_applied_auto_day_with_week(profile, user_id: int, draft) -> None:
+    """Keep today's saved weekly-plan snapshot aligned with an applied daily menu."""
+    if draft["plan_date"] != local_today().isoformat():
+        return
+    plan_row = await db.nutrition_auto_week_plan_for_date(profile["id"], draft["plan_date"])
+    if not plan_row:
+        return
+    days = json.loads(plan_row["days_json"])
+    day = next((item for item in days if item.get("date") == draft["plan_date"]), None)
+    if not day:
+        return
+
+    draft_items = json.loads(draft["items_json"])
+    meals = await db.nutrition_auto_meals(profile["id"])
+    meal_keys = {meal["name"]: meal["meal_key"] for meal in meals}
+    foods = await db.foods(await db.food_owner(user_id))
+    food_by_id = {int(food["id"]): food for food in foods}
+    old_basis = {
+        (int(item["product_id"]), item.get("meal_name")): item.get("weight_basis", "database")
+        for item in day.get("items", [])
+    }
+    synced_items = []
+    for item in draft_items:
+        product_id = int(item["product_id"])
+        food = food_by_id.get(product_id)
+        meal_name = str(item.get("meal") or item.get("meal_name") or "Прийом їжі")
+        unit = str(item.get("unit") or (food["unit"] if food else "г"))
+        synced_items.append({
+            "product_id": product_id,
+            "name": food["name"] if food else str(item.get("name") or "Продукт"),
+            "meal_key": meal_keys.get(meal_name, str(item.get("meal_key") or meal_name)),
+            "meal_name": meal_name,
+            "quantity": float(item["quantity"]),
+            "unit": unit,
+            "weight_basis": old_basis.get((product_id, meal_name), "piece" if unit == "шт" else "database"),
+        })
+
+    day.update({
+        "diet_type": draft["diet_type"],
+        "applied": True,
+        "settings_hash": await custom_nutrition_settings_hash(profile, await db.food_owner(user_id)),
+        "items": synced_items,
+        "totals": json.loads(draft["totals_json"]),
+        "targets": json.loads(draft["targets_json"]),
+    })
+    await db.update_nutrition_auto_week_plan_days(profile["id"], int(plan_row["id"]), days)
 
 
 async def shopping_list_screen(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
