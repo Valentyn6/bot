@@ -10,6 +10,7 @@ import zipfile
 import calendar
 import os
 import tempfile
+import hashlib
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from html import escape
@@ -1115,13 +1116,40 @@ async def generate_custom_nutrition_day(profile, owner_id: int, plan_date: date)
     return result, targets, warning, meal_options, diet_type
 
 
+async def custom_nutrition_settings_hash(profile, owner_id: int) -> str:
+    meals = await db.nutrition_auto_meals(profile["id"])
+    rules = await db.nutrition_auto_rules(profile["id"], owner_id)
+    snapshot = {
+        "allow_repeats": bool(profile["nutrition_allow_duplicates"]),
+        "meals": [
+            {"id": int(meal["id"]), "name": meal["name"], "position": int(meal["position"])}
+            for meal in meals
+        ],
+        "rules": [
+            {
+                "meal_id": int(rule["meal_id"]), "food_id": int(rule["food_id"]),
+                "enabled": bool(rule["enabled"]), "minimum": float(rule["minimum"]),
+                "maximum": float(rule["maximum"]), "step": float(rule["step"]),
+                "preferred": float(rule["preferred"]) if rule["preferred"] is not None else None,
+                "weight_basis": rule["weight_basis"], "name": rule["name"], "unit": rule["unit"],
+                "calories": float(rule["calories"]), "protein": float(rule["protein"]),
+                "fat": float(rule["fat"]), "carbs": float(rule["carbs"]),
+            }
+            for rule in rules
+        ],
+    }
+    encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
     today = local_today()
     days = json.loads(plan_row["days_json"])
+    settings_hash = await custom_nutrition_settings_hash(profile, owner_id)
     changed = 0
     for index, old in enumerate(days):
         plan_date = date.fromisoformat(old["date"])
-        if plan_date <= today or old.get("applied"):
+        if plan_date < today or old.get("applied"):
             continue
         activity = await db.activity_on_date(profile["id"], plan_date.isoformat())
         diet_type = DIET_TRAINING if is_profile_training_day(profile, activity, plan_date) else DIET_REST
@@ -1132,14 +1160,15 @@ async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
             "fat": float(calculated["fat"]), "carbs": float(calculated["carbs"]),
         }
         old_targets = old.get("targets") or {}
-        if diet_type == old["diet_type"] and all(abs(targets[key] - float(old_targets.get(key, 0))) < 0.5 for key in targets):
+        settings_changed = old.get("settings_hash") != settings_hash
+        if not settings_changed and diet_type == old["diet_type"] and all(abs(targets[key] - float(old_targets.get(key, 0))) < 0.5 for key in targets):
             continue
         result, targets, warning, meals, diet_type = await generate_custom_nutrition_day(profile, owner_id, plan_date)
         if result.status not in {"optimal", "feasible"} or not result.items or not result.totals:
             logging.warning("Could not refresh custom nutrition plan for profile %s on %s: %s", profile["id"], plan_date, result.message)
             continue
         days[index] = {
-            "date": old["date"], "diet_type": diet_type, "applied": False,
+            "date": old["date"], "diet_type": diet_type, "applied": False, "settings_hash": settings_hash,
             "items": [{"product_id": item.product_id, "name": item.name, "meal_key": item.meal, "meal_name": item.meal_label, "quantity": item.quantity, "unit": item.unit, "weight_basis": item.weight_basis} for item in result.items],
             "totals": result.totals, "targets": result.targets or targets, "warning": warning,
         }
@@ -1213,6 +1242,7 @@ async def nutrition_auto_week_generate(callback: CallbackQuery) -> None:
     start = local_today()
     existing_plan = await db.nutrition_auto_week_plan_for_date(profile["id"], start.isoformat())
     existing_days = {item["date"]: item for item in json.loads(existing_plan["days_json"])} if existing_plan else {}
+    settings_hash = await custom_nutrition_settings_hash(profile, owner_id)
     days = []
     await callback.answer("Створюю меню на сім днів…")
     for offset in range(7):
@@ -1233,7 +1263,7 @@ async def nutrition_auto_week_generate(callback: CallbackQuery) -> None:
             )
             return
         days.append({
-            "date": plan_date.isoformat(), "diet_type": diet_type, "applied": False,
+            "date": plan_date.isoformat(), "diet_type": diet_type, "applied": False, "settings_hash": settings_hash,
             "items": [{"product_id": item.product_id, "name": item.name, "meal_key": item.meal, "meal_name": item.meal_label, "quantity": item.quantity, "unit": item.unit, "weight_basis": item.weight_basis} for item in result.items],
             "totals": result.totals, "targets": result.targets or targets, "warning": warning,
         })
@@ -1321,6 +1351,7 @@ async def nutrition_auto_week_regenerate_day(callback: CallbackQuery) -> None:
         return
     new_day = {
         "date": day_text, "diet_type": diet_type, "applied": False,
+        "settings_hash": await custom_nutrition_settings_hash(profile, await db.food_owner(callback.from_user.id)),
         "items": [{"product_id": item.product_id, "name": item.name, "meal_key": item.meal, "meal_name": item.meal_label, "quantity": item.quantity, "unit": item.unit, "weight_basis": item.weight_basis} for item in result.items],
         "totals": result.totals, "targets": result.targets or targets, "warning": warning,
     }
