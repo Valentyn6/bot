@@ -140,6 +140,14 @@ class FinanceService:
             raise ValueError("Спочатку додайте токен Monobank.")
         client = MonobankClient(decrypt_token(stored["token_ciphertext"]))
         info = await client.client_info()
+        raw_accounts = info.get("accounts", [])
+        if not isinstance(raw_accounts, list):
+            raise ValueError("Monobank не повернув список рахунків.")
+        own_ibans = {
+            "".join(str(account.get("iban") or "").upper().split())
+            for account in raw_accounts
+            if isinstance(account, dict) and account.get("iban")
+        }
         categories = {row["name"]: row["id"] for row in await self.db.finance_categories(telegram_id)}
         category_ids = {
             "Продукти": next((value for key, value in categories.items() if "продукт" in key.casefold()), None),
@@ -152,9 +160,6 @@ class FinanceService:
             "Інше": next((value for key, value in categories.items() if key.casefold().endswith("інше")), None),
         }
         imported = 0
-        raw_accounts = info.get("accounts", [])
-        if not isinstance(raw_accounts, list):
-            raise ValueError("Monobank не повернув список рахунків.")
         for account in raw_accounts:
             account_id = str(account.get("id", ""))
             if not account_id:
@@ -174,15 +179,21 @@ class FinanceService:
             for item in await client.statement(account_id, days):
                 mcc = item.get("mcc")
                 description = item.get("description") or "Без опису"
-                internal_transfer = is_internal_transfer(description)
+                counter_iban = "".join(str(item.get("counterIban") or "").upper().split())
+                internal_transfer = is_internal_transfer(description) or bool(counter_iban and counter_iban in own_ibans)
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
                 category_name = category_for_mcc(mcc)
                 category_id = None if internal_transfer else (rule["category_id"] if rule else category_ids.get(category_name))
+                transaction_id = str(item.get("id") or "")
+                if internal_transfer and transaction_id:
+                    await self.db.mark_monobank_transaction_internal(
+                        telegram_id, stored["id"], transaction_id,
+                    )
                 saved = await self.db.add_finance_transaction(
                     telegram_id,
                     {
                         "monobank_account_id": stored["id"],
-                        "mono_transaction_id": item.get("id"),
+                        "mono_transaction_id": transaction_id or None,
                         "finance_account_id": finance_account_id,
                         "amount_minor": int(item.get("amount", 0)),
                         "currency_code": int(item.get("currencyCode", 980)),
