@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any
 
@@ -8,6 +9,7 @@ from ..db import Database
 from .monobank import MonobankClient, category_for_mcc, decrypt_token, encrypt_token, token_hint
 
 logger = logging.getLogger(__name__)
+_PAID_OUT_JAR_RE = re.compile(r"виплата\s+банки\s+[«\"“](.+?)[»\"”]", re.IGNORECASE)
 
 
 def is_internal_transfer(description: str) -> bool:
@@ -53,11 +55,14 @@ class FinanceService:
         if not isinstance(raw_jars, list):
             logger.warning("Monobank client-info jars has unexpected type: %s; keeping cached jars", type(raw_jars).__name__)
             return
+        closed_ids = await self.db.closed_finance_jar_ids(telegram_id, monobank_account_id)
         current_ids = []
         for jar in raw_jars:
             if not isinstance(jar, dict) or not jar.get("id"):
                 continue
             external_id = str(jar["id"])
+            if external_id in closed_ids:
+                continue
             if jar.get("balance") is None:
                 current_ids.append(external_id)
                 continue
@@ -160,6 +165,7 @@ class FinanceService:
             "Інше": next((value for key, value in categories.items() if key.casefold().endswith("інше")), None),
         }
         imported = 0
+        paid_out_jar_titles: set[str] = set()
         for account in raw_accounts:
             account_id = str(account.get("id", ""))
             if not account_id:
@@ -179,6 +185,9 @@ class FinanceService:
             for item in await client.statement(account_id, days):
                 mcc = item.get("mcc")
                 description = item.get("description") or "Без опису"
+                payout_match = _PAID_OUT_JAR_RE.search(description)
+                if payout_match:
+                    paid_out_jar_titles.add(payout_match.group(1).strip())
                 counter_iban = "".join(str(item.get("counterIban") or "").upper().split())
                 internal_transfer = is_internal_transfer(description) or bool(counter_iban and counter_iban in own_ibans)
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
@@ -207,6 +216,8 @@ class FinanceService:
                     },
                 )
                 imported += int(saved is not None)
+        for jar_title in paid_out_jar_titles:
+            await self.db.close_finance_jars_by_title(telegram_id, stored["id"], jar_title)
         raw_jars = info.get("jars")
         await self._sync_jars(telegram_id, stored["id"], raw_jars)
         return imported

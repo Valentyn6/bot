@@ -25,13 +25,13 @@ REQUIRED_TABLES = {"telegram_accounts", "profiles", "food_database", "food_log"}
 FULL_DATA_TABLES = {
     "telegram_accounts", "user_preferences", "profiles", "food_database", "food_log", "meal_templates",
     "weight_log", "activity_log", "sleep_log", "monobank_accounts", "finance_categories",
-    "finance_budgets", "finance_accounts", "finance_jars", "finance_auto_rules", "finance_transactions",
+    "finance_budgets", "finance_accounts", "finance_jars", "finance_closed_jars", "finance_auto_rules", "finance_transactions",
     "goals", "habits", "habit_logs", "reflection_entries", "weekly_reflections", "training_exercises",
     "training_programs", "training_days", "training_program_exercises", "training_sessions", "training_exercise_logs",
 }
 COUNT_TABLES = {
     "telegram_accounts", "profiles", "food_database", "food_log", "activity_log", "weight_log", "sleep_log",
-    "finance_transactions", "finance_category_budget_groups", "goals", "habits", "habit_logs", "reflection_entries", "weekly_reflections",
+    "finance_transactions", "finance_jars", "finance_closed_jars", "finance_category_budget_groups", "goals", "habits", "habit_logs", "reflection_entries", "weekly_reflections",
     "training_programs", "training_sessions", "training_exercise_logs",
     "nutrition_food_rules", "nutrition_auto_meals", "nutrition_auto_food_rules", "nutrition_auto_week_plans", "nutrition_plan_drafts",
 }

@@ -290,6 +290,14 @@ CREATE TABLE IF NOT EXISTS finance_jars (
     UNIQUE(monobank_account_id, external_id),
     FOREIGN KEY(monobank_account_id) REFERENCES monobank_accounts(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS finance_closed_jars (
+    monobank_account_id INTEGER NOT NULL,
+    external_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    closed_at TEXT NOT NULL,
+    PRIMARY KEY(monobank_account_id, external_id),
+    FOREIGN KEY(monobank_account_id) REFERENCES monobank_accounts(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS finance_auto_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     telegram_id INTEGER NOT NULL,
@@ -1388,6 +1396,40 @@ class Database:
         await self._db().commit()
         row = await (await self._db().execute("SELECT * FROM finance_jars WHERE monobank_account_id=? AND external_id=?", (monobank_account_id, external_id))).fetchone()
         return int(row["id"])
+
+    async def close_finance_jars_by_title(self, telegram_id: int, monobank_account_id: int, title: str) -> int:
+        rows = await (await self._db().execute(
+            "SELECT fj.external_id, fj.title FROM finance_jars fj "
+            "JOIN monobank_accounts ma ON ma.id=fj.monobank_account_id "
+            "WHERE ma.telegram_id=? AND fj.monobank_account_id=? AND fj.title=? COLLATE NOCASE",
+            (telegram_id, monobank_account_id, title),
+        )).fetchall()
+        if not rows:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        db = self._db()
+        for row in rows:
+            await db.execute(
+                "INSERT INTO finance_closed_jars(monobank_account_id, external_id, title, closed_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(monobank_account_id, external_id) DO UPDATE SET "
+                "title=excluded.title, closed_at=excluded.closed_at",
+                (monobank_account_id, row["external_id"], row["title"], now),
+            )
+        await db.execute(
+            "DELETE FROM finance_jars WHERE monobank_account_id=? AND title=? COLLATE NOCASE",
+            (monobank_account_id, title),
+        )
+        await db.commit()
+        return len(rows)
+
+    async def closed_finance_jar_ids(self, telegram_id: int, monobank_account_id: int) -> set[str]:
+        rows = await (await self._db().execute(
+            "SELECT external_id FROM finance_closed_jars c "
+            "JOIN monobank_accounts ma ON ma.id=c.monobank_account_id "
+            "WHERE ma.telegram_id=? AND c.monobank_account_id=?",
+            (telegram_id, monobank_account_id),
+        )).fetchall()
+        return {str(row["external_id"]) for row in rows}
 
     async def finance_jars(self, telegram_id: int) -> list[aiosqlite.Row]:
         return await (await self._db().execute("SELECT fj.*, ma.telegram_id FROM finance_jars fj JOIN monobank_accounts ma ON ma.id=fj.monobank_account_id WHERE ma.telegram_id=? ORDER BY fj.title, fj.id", (telegram_id,))).fetchall()
