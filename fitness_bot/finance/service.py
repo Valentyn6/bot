@@ -28,10 +28,10 @@ def is_personal_transfer(description: str, mcc: int | None) -> bool:
         "переказ",
         "перерахування",
         "від:",
-        "переказ коштів",
-        "переказ на картку",
-        "переказ з картки",
-        "переказ на рахунок",
+        "з білої картки",
+        "на картку",
+        "з картки",
+        "на рахунок",
     )
     transfer_mccs = {4829, 6536, 6537, 6538, 6540}
     return any(marker in normalized for marker in transfer_markers) or mcc in transfer_mccs
@@ -208,18 +208,27 @@ class FinanceService:
                 internal_transfer = is_internal_transfer(description) or bool(counter_iban and counter_iban in own_ibans)
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
                 category_name = category_for_mcc(mcc)
+                is_transfer = is_personal_transfer(description, mcc)
                 if internal_transfer:
                     category_id = None
+                elif is_transfer:
+                    category_id = category_ids.get("Перекази") or category_ids.get("Інше")
                 elif rule:
                     category_id = rule["category_id"]
-                elif is_personal_transfer(description, mcc):
-                    category_id = category_ids.get("Перекази") or category_ids.get("Інше")
                 else:
                     category_id = category_ids.get(category_name)
                 transaction_id = str(item.get("id") or "")
                 if internal_transfer and transaction_id:
                     await self.db.mark_monobank_transaction_internal(
                         telegram_id, stored["id"], transaction_id,
+                    )
+                elif is_transfer and transaction_id and category_ids.get("Перекази"):
+                    await self.db.reclassify_monobank_transfer_if_other(
+                        telegram_id,
+                        stored["id"],
+                        transaction_id,
+                        category_ids["Перекази"],
+                        category_ids.get("Інше"),
                     )
                 saved = await self.db.add_finance_transaction(
                     telegram_id,
