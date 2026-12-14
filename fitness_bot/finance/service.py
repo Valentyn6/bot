@@ -22,6 +22,21 @@ def is_internal_transfer(description: str) -> bool:
     )
 
 
+def is_personal_transfer(description: str, mcc: int | None) -> bool:
+    normalized = " ".join((description or "").casefold().split())
+    transfer_markers = (
+        "переказ",
+        "перерахування",
+        "від:",
+        "переказ коштів",
+        "переказ на картку",
+        "переказ з картки",
+        "переказ на рахунок",
+    )
+    transfer_mccs = {4829, 6536, 6537, 6538, 6540}
+    return any(marker in normalized for marker in transfer_markers) or mcc in transfer_mccs
+
+
 class FinanceService:
     def __init__(self, db: Database):
         self.db = db
@@ -163,6 +178,7 @@ class FinanceService:
             "Розваги": next((value for key, value in categories.items() if "розваг" in key.casefold() or "дозвіл" in key.casefold()), None),
             "Покупки": next((value for key, value in categories.items() if "покуп" in key.casefold() or "одяг" in key.casefold()), None),
             "Інше": next((value for key, value in categories.items() if key.casefold().endswith("інше")), None),
+            "Перекази": next((value for key, value in categories.items() if "переказ" in key.casefold()), None),
         }
         imported = 0
         paid_out_jar_titles: set[str] = set()
@@ -192,7 +208,14 @@ class FinanceService:
                 internal_transfer = is_internal_transfer(description) or bool(counter_iban and counter_iban in own_ibans)
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
                 category_name = category_for_mcc(mcc)
-                category_id = None if internal_transfer else (rule["category_id"] if rule else category_ids.get(category_name))
+                if internal_transfer:
+                    category_id = None
+                elif rule:
+                    category_id = rule["category_id"]
+                elif is_personal_transfer(description, mcc):
+                    category_id = category_ids.get("Перекази") or category_ids.get("Інше")
+                else:
+                    category_id = category_ids.get(category_name)
                 transaction_id = str(item.get("id") or "")
                 if internal_transfer and transaction_id:
                     await self.db.mark_monobank_transaction_internal(
