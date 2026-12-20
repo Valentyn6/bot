@@ -22,7 +22,7 @@ def is_internal_transfer(description: str) -> bool:
     )
 
 
-def is_personal_transfer(description: str, mcc: int | None) -> bool:
+def is_personal_transfer(description: str, mcc: int | None = None) -> bool:
     normalized = " ".join((description or "").casefold().split())
     transfer_markers = (
         "переказ",
@@ -33,8 +33,7 @@ def is_personal_transfer(description: str, mcc: int | None) -> bool:
         "з картки",
         "на рахунок",
     )
-    transfer_mccs = {4829, 6536, 6537, 6538, 6540}
-    return any(marker in normalized for marker in transfer_markers) or mcc in transfer_mccs
+    return any(marker in normalized for marker in transfer_markers)
 
 
 class FinanceService:
@@ -179,6 +178,7 @@ class FinanceService:
             "Покупки": next((value for key, value in categories.items() if "покуп" in key.casefold() or "одяг" in key.casefold()), None),
             "Інше": next((value for key, value in categories.items() if key.casefold().endswith("інше")), None),
             "Перекази": next((value for key, value in categories.items() if "переказ" in key.casefold()), None),
+            "Обов'язковий платіж": next((value for key, value in categories.items() if "обов'язков" in key.casefold() and "платіж" in key.casefold()), None),
         }
         imported = 0
         paid_out_jar_titles: set[str] = set()
@@ -209,10 +209,13 @@ class FinanceService:
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
                 category_name = category_for_mcc(mcc)
                 is_transfer = is_personal_transfer(description, mcc)
+                is_monthly_payment = "щомісячний платіж" in " ".join(description.casefold().split())
                 if internal_transfer:
                     category_id = None
                 elif is_transfer:
                     category_id = category_ids.get("Перекази") or category_ids.get("Інше")
+                elif is_monthly_payment and category_ids.get("Обов'язковий платіж"):
+                    category_id = category_ids["Обов'язковий платіж"]
                 elif rule:
                     category_id = rule["category_id"]
                 else:
@@ -229,6 +232,14 @@ class FinanceService:
                         transaction_id,
                         category_ids["Перекази"],
                         category_ids.get("Інше"),
+                    )
+                elif is_monthly_payment and transaction_id and category_ids.get("Перекази") and category_ids.get("Обов'язковий платіж"):
+                    await self.db.reclassify_monobank_category_if_current(
+                        telegram_id,
+                        stored["id"],
+                        transaction_id,
+                        category_ids["Обов'язковий платіж"],
+                        category_ids["Перекази"],
                     )
                 saved = await self.db.add_finance_transaction(
                     telegram_id,

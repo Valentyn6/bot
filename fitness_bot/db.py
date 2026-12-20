@@ -1648,6 +1648,23 @@ class Database:
         await self._db().commit()
         return cur.rowcount > 0
 
+    async def reclassify_monobank_category_if_current(
+        self,
+        telegram_id: int,
+        monobank_account_id: int,
+        transaction_id: str,
+        target_category_id: int,
+        current_category_id: int,
+    ) -> bool:
+        cur = await self._db().execute(
+            "UPDATE finance_transactions SET category_id=? "
+            "WHERE telegram_id=? AND monobank_account_id=? AND mono_transaction_id=? "
+            "AND source='monobank' AND is_internal_transfer=0 AND category_id=?",
+            (target_category_id, telegram_id, monobank_account_id, transaction_id, current_category_id),
+        )
+        await self._db().commit()
+        return cur.rowcount > 0
+
     async def finance_transactions(self, telegram_id: int, limit: int = 20) -> list[aiosqlite.Row]:
         return await (await self._db().execute(
             "SELECT t.*, COALESCE(fa.alias, t.account_label) AS display_account_label, c.name AS category_name FROM finance_transactions t LEFT JOIN finance_categories c ON c.id=t.category_id LEFT JOIN finance_accounts fa ON fa.id=t.finance_account_id WHERE t.telegram_id=? ORDER BY t.occurred_at DESC, t.id DESC LIMIT ?",
