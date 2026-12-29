@@ -12,7 +12,7 @@ from ..calculations import parse_number
 from ..charts import expense_category_chart
 from ..chart_delivery import remove_last_graph, send_graph
 from ..db import Database
-from ..insights import recurring_payments
+from ..insights import payment_candidates, project_payments
 from ..time_utils import APP_TIMEZONE, local_today
 from .service import FinanceService
 from .states import BudgetFlow, CardAliasFlow, CashFlow, CustomCategoryFlow, FinanceTokenFlow
@@ -318,22 +318,29 @@ async def finance_menu(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(F.data == "finance:forecast")
-async def finance_forecast(callback: CallbackQuery) -> None:
-    if not await allowed(callback):
-        return
+async def load_payment_candidates(user_id: int):
     today = local_today()
-    raw = await _db.insight_expenses(callback.from_user.id, (today - timedelta(days=180)).isoformat(), today.isoformat())
+    raw = await _db.insight_expenses(user_id, (today - timedelta(days=180)).isoformat(), today.isoformat())
     rows = []
     for row in raw:
         stamp = datetime.fromisoformat(row['occurred_at'])
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
         rows.append({**dict(row), 'local_date': stamp.astimezone(APP_TIMEZONE).date().isoformat()})
-    payments = recurring_payments(rows, today)
+    return today, payment_candidates(rows, today), await _db.recurring_decisions(user_id)
+
+
+@router.callback_query(F.data == "finance:forecast")
+async def finance_forecast(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    today, candidates, decisions = await load_payment_candidates(callback.from_user.id)
+    confirmed = [p for p in candidates if decisions.get(p['key']) == 'confirmed']
+    pending = [p for p in candidates if p['key'] not in decisions]
+    payments = project_payments(confirmed, today)
     lines = ["🗓 <b>Прогноз платежів · 30 днів</b>", ""]
     if not payments:
-        lines.append("Регулярних платежів поки не виявлено. Потрібні щонайменше два схожі щомісячні або три щотижневі списання.")
+        lines.append("Немає підтверджених майбутніх платежів для прогнозу.")
     else:
         totals = {}
         for p in payments[:30]:
@@ -357,9 +364,84 @@ async def finance_forecast(callback: CallbackQuery) -> None:
             spent = sum(p['amount'] for p in payments if p['currency'] == code)
             lines.append(f"• {money(balance, code)} → {money(balance - spent, code)}")
         lines.append("<i>За останніми збереженими залишками карток, без скарбничок. Закриті картки можуть бути в кеші.</i>")
-    lines.append("\n<i>Оцінка за історією схожих списань. Майбутні доходи й інші витрати не враховані. Дати та суми можуть змінитися.</i>")
-    await callback.message.edit_text('\n'.join(lines), parse_mode="HTML", reply_markup=keyboard([[('← До фінансів', 'finance:menu')]]))
+    if pending:
+        lines.append(f"\n🔎 Можливих регулярних платежів для перевірки: {len(pending)}.")
+    if any(p['overdue'] for p in confirmed):
+        lines.append("\n⚠️ Для деяких підтверджених платежів давно немає нового списання. Вони не включені в прогноз.")
+    lines.append("\n<i>Прогноз включає підтверджені платежі. Майбутні доходи й інші витрати не враховані. Дати та суми можуть змінитися.</i>")
+    await callback.message.edit_text('\n'.join(lines), parse_mode="HTML", reply_markup=keyboard([
+        [('🔎 Перевірити регулярні платежі', 'finance:recurring:0')], [('← До фінансів', 'finance:menu')]]))
     await callback.answer()
+
+
+async def show_recurring_candidate(callback: CallbackQuery, page: int) -> None:
+    today, candidates, decisions = await load_payment_candidates(callback.from_user.id)
+    if not candidates:
+        await callback.message.edit_text(
+            "🔎 <b>Регулярні платежі</b>\n\nПоки не знайдено достатньо схожих списань за 180 днів.",
+            parse_mode="HTML", reply_markup=keyboard([[('← Прогноз', 'finance:forecast')]]))
+        return
+    page = max(0, min(page, len(candidates) - 1))
+    p = candidates[page]
+    status = decisions.get(p['key'])
+    label = {'confirmed': '✅ Підтверджено', 'ignored': '🚫 Ігнорується'}.get(status, '❓ Потребує перевірки')
+    cadence = 'щомісяця' if p['cadence'] == 'month' else 'щотижня'
+    lines = [f"🔎 <b>Можливий регулярний платіж · {page + 1}/{len(candidates)}</b>", "",
+             f"<b>{escape(p['name'][:150])}</b>", f"Частота · {cadence} · збігів {p['count']}",
+             f"Типова сума · {money(p['amount'], p['currency'])}",
+             f"Діапазон · {money(p['min_amount'], p['currency'])} – {money(p['max_amount'], p['currency'])}",
+             f"Останнє списання · {p['last']:%d.%m.%Y}", f"Очікувана дата · {p['next']:%d.%m.%Y}", label]
+    if p['overdue']:
+        lines.append("⚠️ Дата минула. До прогнозу не включається, доки не з’явиться нове списання.")
+    rows = []
+    if status != 'confirmed':
+        rows.append([('✅ Підтвердити', f"finance:recset:c:{p['key']}:{page}")])
+    if status != 'ignored':
+        rows.append([('🚫 Ігнорувати', f"finance:recset:i:{p['key']}:{page}")])
+    if status:
+        rows.append([('↩️ Скинути рішення', f"finance:recset:r:{p['key']}:{page}")])
+    nav = []
+    if page > 0:
+        nav.append(('←', f'finance:recurring:{page - 1}'))
+    if page + 1 < len(candidates):
+        nav.append(('→', f'finance:recurring:{page + 1}'))
+    if nav:
+        rows.append(nav)
+    rows.append([('← Прогноз', 'finance:forecast')])
+    await callback.message.edit_text('\n'.join(lines), parse_mode='HTML', reply_markup=keyboard(rows))
+
+
+@router.callback_query(F.data.startswith("finance:recurring:"))
+async def recurring_menu(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    try:
+        page = int(callback.data.rsplit(':', 1)[1])
+    except ValueError:
+        await callback.answer('Некоректна сторінка.', show_alert=True)
+        return
+    await show_recurring_candidate(callback, page)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("finance:recset:"))
+async def recurring_decision(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    try:
+        _, _, action, key, page = callback.data.split(':')
+        page = int(page)
+        decision = {'c': 'confirmed', 'i': 'ignored', 'r': None}[action]
+    except (ValueError, KeyError):
+        await callback.answer('Некоректна кнопка.', show_alert=True)
+        return
+    _, candidates, _ = await load_payment_candidates(callback.from_user.id)
+    if not any(p['key'] == key for p in candidates):
+        await callback.answer('Кандидат уже змінився. Відкрийте прогноз знову.', show_alert=True)
+        return
+    await _db.set_recurring_decision(callback.from_user.id, key, decision)
+    await show_recurring_candidate(callback, page)
+    await callback.answer('Збережено')
 
 
 @router.callback_query(F.data == "finance:settings:allocation")

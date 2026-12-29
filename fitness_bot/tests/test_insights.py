@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from fitness_bot.insights import recurring_payments, shift_month, sleep_patterns, training_progress
+from fitness_bot.insights import payment_candidates, project_payments, recurring_payments, shift_month, sleep_patterns, training_progress
 
 
 def test_sleep_pairs_with_next_day_and_requires_enough_observations():
@@ -44,6 +44,54 @@ def test_recurring_monthly_and_weekly_and_currency():
     assert sum(p['currency'] == 840 for p in result) == 4
     assert shift_month(date(2024, 1, 31), 1) == date(2024, 2, 29)
     assert not recurring_payments([payment('2026-10-01'), payment('2026-10-02')], date(2026, 10, 3))
+
+
+def test_candidates_with_variable_amounts_other_purchases_and_missing_month():
+    def payment(day, amount):
+        return {'local_date': day, 'amount_minor': -amount, 'currency_code': 980, 'description': 'Інтернет'}
+    rows = [payment('2026-08-05', 30000), payment('2026-09-06', 42000),
+            payment('2026-09-17', 1500), payment('2026-11-05', 39000)]
+    found = payment_candidates(rows, date(2026, 11, 7))
+    assert len(found) == 1 and found[0]['count'] == 3 and found[0]['cadence'] == 'month'
+    assert found[0]['min_amount'] == 30000 and found[0]['max_amount'] == 42000
+    assert project_payments(found, date(2026, 11, 7))[0]['date'] == date(2026, 12, 5)
+
+
+def test_candidates_do_not_project_overdue_or_same_day_noise():
+    rows = [{'local_date': day, 'amount_minor': -1000, 'currency_code': 980, 'description': 'Сервіс'}
+            for day in ('2026-10-01', '2026-11-01', '2026-11-01')]
+    found = payment_candidates(rows, date(2026, 12, 20))
+    assert len(found) == 1 and found[0]['overdue']
+    assert not project_payments(found, date(2026, 12, 20))
+    assert not payment_candidates(rows[1:], date(2026, 11, 2))
+
+
+def test_processor_prefix_does_not_split_merchant():
+    rows = [{'local_date': day, 'amount_minor': -10000, 'currency_code': 980, 'description': name}
+            for day, name in [('2026-10-05', 'LIQPAY*Internet'), ('2026-11-05', 'Internet')]]
+    found = payment_candidates(rows, date(2026, 11, 6))
+    assert len(found) == 1 and found[0]['count'] == 2
+
+
+def test_recurring_decisions_persist_per_user(tmp_path):
+    import asyncio
+    from fitness_bot.db import Database
+
+    async def scenario():
+        db = Database(str(tmp_path / 'decisions.sqlite3'))
+        await db.connect()
+        try:
+            await db.ensure_account(1)
+            await db.ensure_account(2)
+            await db.set_recurring_decision(1, 'key', 'confirmed')
+            assert await db.recurring_decisions(1) == {'key': 'confirmed'}
+            assert not await db.recurring_decisions(2)
+            await db.set_recurring_decision(1, 'key', 'ignored')
+            await db.set_recurring_decision(1, 'key', None)
+            assert not await db.recurring_decisions(1)
+        finally:
+            await db.close()
+    asyncio.run(scenario())
 
 
 def test_insight_queries_are_scoped_and_exclude_transfers(tmp_path):

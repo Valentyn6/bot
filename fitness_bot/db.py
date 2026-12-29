@@ -336,6 +336,13 @@ CREATE TABLE IF NOT EXISTS finance_transactions (
     ,FOREIGN KEY(goal_id) REFERENCES goals(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS idx_finance_transactions_user_date ON finance_transactions(telegram_id, occurred_at);
+CREATE TABLE IF NOT EXISTS finance_recurring_decisions (
+    telegram_id INTEGER NOT NULL,
+    candidate_key TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('confirmed', 'ignored')),
+    PRIMARY KEY(telegram_id, candidate_key),
+    FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS goals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     telegram_id INTEGER NOT NULL,
@@ -1226,6 +1233,24 @@ class Database:
             "AND occurred_at>=? AND occurred_at<? ORDER BY occurred_at",
             (telegram_id, lower, upper),
         )).fetchall()
+
+    async def recurring_decisions(self, telegram_id: int) -> dict[str, str]:
+        rows = await (await self._db().execute(
+            "SELECT candidate_key, decision FROM finance_recurring_decisions WHERE telegram_id=?", (telegram_id,),
+        )).fetchall()
+        return {row['candidate_key']: row['decision'] for row in rows}
+
+    async def set_recurring_decision(self, telegram_id: int, key: str, decision: str | None) -> None:
+        conn = self._db()
+        if decision is None:
+            await conn.execute("DELETE FROM finance_recurring_decisions WHERE telegram_id=? AND candidate_key=?", (telegram_id, key))
+        else:
+            await conn.execute(
+                "INSERT INTO finance_recurring_decisions(telegram_id,candidate_key,decision) VALUES (?,?,?) "
+                "ON CONFLICT(telegram_id,candidate_key) DO UPDATE SET decision=excluded.decision",
+                (telegram_id, key, decision),
+            )
+        await conn.commit()
 
     async def insight_habit_logs(self, telegram_id: int, start: str, end: str):
         return await (await self._db().execute(

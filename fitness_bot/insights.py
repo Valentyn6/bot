@@ -4,6 +4,8 @@ from __future__ import annotations
 from calendar import monthrange
 from collections import defaultdict
 from datetime import date, timedelta
+from hashlib import sha256
+import re
 from html import escape
 from statistics import mean, median
 
@@ -88,51 +90,99 @@ def training_progress(rows, prior_peaks=()) -> list[dict]:
     return sorted(result, key=lambda r: r['name'].casefold())
 
 
-def recurring_payments(rows, today: date, horizon: int = 30) -> list[dict]:
-    """Infer only regular, similarly sized non-transfer expenses. Dates are local."""
+def merchant_key(name: str) -> str:
+    # Strip only known payment processor prefixes when a merchant name follows.
+    normalized = ' '.join(name.casefold().split())
+    return re.sub(r'^(?:liqpay|wayforpay)\s*[*:·]\s*(?=\S)', '', normalized)
+
+
+def payment_candidates(rows, today: date) -> list[dict]:
+    """Find plausible schedules within a merchant's other purchases for user confirmation."""
     groups = defaultdict(list)
     for row in rows:
-        name = ' '.join(str(row['description']).split())
+        name = ' '.join(str(row['description'] or '').split())
         if name and int(row['amount_minor']) < 0:
-            groups[(name.casefold(), int(row['currency_code']))].append(
+            groups[(merchant_key(name), int(row['currency_code']))].append(
                 (date.fromisoformat(row['local_date']), -int(row['amount_minor']), name))
     result = []
-    end = today + timedelta(days=horizon)
-    for (_, currency), entries in groups.items():
+    for (merchant, currency), entries in groups.items():
         entries.sort()
+        # Multiple purchases on one day do not establish a schedule.
+        by_day = {}
+        for entry in entries:
+            by_day[entry[0]] = entry
+        entries = list(by_day.values())
         if len(entries) < 2:
             continue
-        dates = [e[0] for e in entries]
-        amounts = [e[1] for e in entries]
-        typical = int(round(median(amounts)))
-        if typical <= 0 or any(abs(a - typical) > max(100, typical * .10) for a in amounts):
+        best = None
+        for cadence, tolerance, minimum, max_age, coverage in (
+                ('month', 4, 2, 100, .45), ('week', 2, 3, 60, .60)):
+            for anchor in reversed(entries[-30:]):
+                if (today - anchor[0]).days > max_age:
+                    break
+                matched = [anchor]
+                misses = 0
+                for n in range(1, 7 if cadence == 'month' else 27):
+                    expected = (shift_month(anchor[0], -n) if cadence == 'month'
+                                else anchor[0] - timedelta(days=7 * n))
+                    matches = [e for e in entries if abs((e[0] - expected).days) <= tolerance
+                               and e[0] < matched[-1][0]]
+                    if matches:
+                        matched.append(min(matches, key=lambda e: abs((e[0] - expected).days)))
+                        misses = 0
+                    else:
+                        misses += 1
+                        if misses >= 2:
+                            break
+                if len(matched) < minimum:
+                    continue
+                span = (anchor[0] - matched[-1][0]).days
+                nearby = sum(matched[-1][0] - timedelta(days=tolerance) <= e[0] <= anchor[0] + timedelta(days=tolerance)
+                             for e in entries)
+                ratio = len(matched) / nearby
+                if ratio < coverage:
+                    continue
+                # Prefer more observed cycles and better coverage; amount may legitimately vary.
+                score = (len(matched) * ratio, len(matched), -((today - anchor[0]).days), -span)
+                if best is None or score > best[0]:
+                    best = (score, cadence, matched)
+        if best is None:
             continue
-        gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
-        if all(25 <= gap <= 35 for gap in gaps):
-            cadence = 'місяць'
-            if (today - dates[-1]).days > 40:
-                continue
-            n = 1
-            next_day = shift_month(dates[-1], n)
-            while next_day <= today:
-                n += 1
-                next_day = shift_month(dates[-1], n)
-            while next_day <= end:
-                result.append({'date': next_day, 'amount': typical, 'currency': currency,
-                               'name': entries[-1][2], 'cadence': cadence})
-                n += 1
-                next_day = shift_month(dates[-1], n)
-        elif len(gaps) >= 2 and all(6 <= gap <= 8 for gap in gaps):
-            if (today - dates[-1]).days > 10:
-                continue
-            next_day = dates[-1] + timedelta(days=7)
-            while next_day <= today:
-                next_day += timedelta(days=7)
-            while next_day <= end:
-                result.append({'date': next_day, 'amount': typical, 'currency': currency,
-                               'name': entries[-1][2], 'cadence': 'тиждень'})
-                next_day += timedelta(days=7)
+        _, cadence, matched = best
+        last = matched[0][0]
+        amounts = [e[1] for e in matched]
+        key = sha256(f'{currency}\0{merchant}\0{cadence}'.encode()).hexdigest()[:24]
+        next_day = shift_month(last, 1) if cadence == 'month' else last + timedelta(days=7)
+        grace = 5 if cadence == 'month' else 3
+        result.append({'key': key, 'name': matched[0][2], 'currency': currency, 'cadence': cadence,
+                       'amount': int(round(median(amounts))), 'count': len(matched), 'last': last,
+                       'next': next_day, 'overdue': next_day < today - timedelta(days=grace),
+                       'min_amount': min(amounts), 'max_amount': max(amounts)})
+    return sorted(result, key=lambda r: (r['overdue'], r['next'], r['name']))
+
+
+def project_payments(candidates, today: date, horizon: int = 30) -> list[dict]:
+    result = []
+    end = today + timedelta(days=horizon)
+    for item in candidates:
+        if item['overdue']:
+            continue
+        n = 1
+        last = item['last']
+        while True:
+            day = shift_month(last, n) if item['cadence'] == 'month' else last + timedelta(days=7 * n)
+            if day > end:
+                break
+            if day > today:
+                result.append({'date': day, 'amount': item['amount'], 'currency': item['currency'],
+                               'name': item['name'], 'cadence': item['cadence']})
+            n += 1
     return sorted(result, key=lambda r: (r['date'], r['name']))
+
+
+def recurring_payments(rows, today: date, horizon: int = 30) -> list[dict]:
+    """Convenience projection of detected schedules; UI requires confirmation."""
+    return project_payments(payment_candidates(rows, today), today, horizon)
 
 
 def progress_text(progress: list[dict]) -> str:
