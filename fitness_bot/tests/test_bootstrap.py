@@ -15,7 +15,7 @@ def test_application_bootstrap_without_telegram_network(tmp_path, monkeypatch):
     monkeypatch.setattr(bot_module, "setup_logging", lambda level: None)
 
     async def stop_before_polling(self, bot, **kwargs):
-        assert len(self.sub_routers) == 3
+        assert len(self.sub_routers) == 5
 
     monkeypatch.setattr(Dispatcher, "start_polling", stop_before_polling)
 

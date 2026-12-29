@@ -629,15 +629,16 @@ class Database:
             await self._db().execute("ALTER TABLE finance_transactions ADD COLUMN goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL")
         if "is_internal_transfer" not in columns:
             await self._db().execute("ALTER TABLE finance_transactions ADD COLUMN is_internal_transfer INTEGER NOT NULL DEFAULT 0")
-        await self._db().execute(
-            "UPDATE finance_transactions SET is_internal_transfer=1, category_id=NULL "
-            "WHERE source='monobank' AND ("
-            "LOWER(description) LIKE '%міграції рахунку%' "
-            "OR description LIKE '%Поповнення «%' "
-            "OR description LIKE '%Часткове зняття банки%' "
-            "OR description LIKE '%Виплата банки%' "
-            "OR description LIKE '%виплата банки%')"
-        )
+            # Upgrade legacy schema once. Normal startup must preserve saved categories.
+            await self._db().execute(
+                "UPDATE finance_transactions SET is_internal_transfer=1, category_id=NULL "
+                "WHERE source='monobank' AND ("
+                "LOWER(description) LIKE '%міграції рахунку%' "
+                "OR description LIKE '%Поповнення «%' "
+                "OR description LIKE '%Часткове зняття банки%' "
+                "OR description LIKE '%Виплата банки%' "
+                "OR description LIKE '%виплата банки%')"
+            )
         await self._db().execute("CREATE INDEX IF NOT EXISTS idx_finance_transactions_goal ON finance_transactions(goal_id)")
 
     async def _migrate_finance_auto_rules(self) -> None:
@@ -1910,10 +1911,14 @@ class Database:
     async def add_goal_contribution(self, telegram_id: int, goal_id: int, amount: float) -> bool:
         if amount <= 0:
             raise ValueError("Внесок має бути більшим за нуль.")
-        goal = await (await self._db().execute("SELECT current_value FROM goals WHERE id=? AND telegram_id=? AND status='active'", (goal_id, telegram_id))).fetchone()
-        if not goal:
-            return False
-        return await self.update_goal_progress(telegram_id, goal_id, float(goal["current_value"]) + amount)
+        cursor = await self._db().execute(
+            "UPDATE goals SET current_value=current_value+?, "
+            "status=CASE WHEN current_value+?>=target_value THEN 'completed' ELSE 'active' END, "
+            "updated_at=? WHERE id=? AND telegram_id=? AND status='active'",
+            (amount, amount, datetime.now().isoformat(timespec="seconds"), goal_id, telegram_id),
+        )
+        await self._db().commit()
+        return cursor.rowcount == 1
 
     async def delete_goal(self, telegram_id: int, goal_id: int) -> bool:
         cur = await self._db().execute("DELETE FROM goals WHERE id=? AND telegram_id=?", (goal_id, telegram_id))

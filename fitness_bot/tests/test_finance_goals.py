@@ -59,8 +59,8 @@ def test_finance_dashboard_explains_period_budget_and_separates_currencies():
     assert "перевищено на 100.00 ₴" in text
     assert "Без категорії:</b> 2 операцій" in text
     assert "запас автономії" not in text.casefold()
-    assert len(dashboard_menu(0).inline_keyboard) == 7
-    assert dashboard_menu(0).inline_keyboard[4][0].callback_data == "finance:repeat-cash"
+    assert len(dashboard_menu(0).inline_keyboard) == 8
+    assert dashboard_menu(0).inline_keyboard[5][0].callback_data == "finance:repeat-cash"
 
 
 def test_finance_comparison_labels_periods_and_currencies():
@@ -328,7 +328,7 @@ def test_finance_dashboard_uses_negative_live_balance(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_account_migration_transactions_are_internal_after_database_migration(tmp_path):
+def test_existing_account_migration_transaction_is_not_reclassified_on_startup(tmp_path):
     async def scenario():
         database = Database(str(tmp_path / "finance-migration.sqlite3"))
         await database.connect()
@@ -347,12 +347,10 @@ def test_account_migration_transactions_are_internal_after_database_migration(tm
 
         transaction = (await database.finance_transactions(1, 1))[0]
         summary = await database.finance_summary(1, 300000)
-        assert transaction["is_internal_transfer"] == 1
-        assert transaction["category_id"] is None
-        assert summary["income"] == 0
-        assert summary["expenses"] == 0
-        assert summary["internal_transfer_totals"][0]["net"] == -567501
-        assert summary["categories"] == []
+        assert transaction["is_internal_transfer"] == 0
+        assert transaction["category_id"] == category_id
+        assert summary["expenses"] == 567501
+        assert summary["internal_transfer_totals"] == []
         await database.close()
 
     asyncio.run(scenario())
@@ -384,7 +382,7 @@ def test_income_only_category_is_not_listed_as_expense_category(tmp_path):
     asyncio.run(scenario())
 
 
-def test_jar_top_up_and_withdrawal_are_internal_transfers(tmp_path):
+def test_existing_jar_transactions_are_not_reclassified_on_startup(tmp_path):
     async def scenario():
         database = Database(str(tmp_path / "finance-jar-transfers.sqlite3"))
         await database.connect()
@@ -407,12 +405,11 @@ def test_jar_top_up_and_withdrawal_are_internal_transfers(tmp_path):
 
         transactions = await database.finance_transactions(1, 2)
         summary = await database.finance_summary(1, 300000)
-        assert all(transaction["is_internal_transfer"] == 1 for transaction in transactions)
-        assert all(transaction["category_id"] is None for transaction in transactions)
-        assert summary["income"] == 0
-        assert summary["expenses"] == 0
-        assert summary["internal_transfer_totals"][0]["net"] == -84900
-        assert summary["categories"] == []
+        assert all(transaction["is_internal_transfer"] == 0 for transaction in transactions)
+        assert all(transaction["category_id"] == category_id for transaction in transactions)
+        assert summary["income"] == 100
+        assert summary["expenses"] == 85000
+        assert summary["internal_transfer_totals"] == []
         await database.close()
 
     asyncio.run(scenario())

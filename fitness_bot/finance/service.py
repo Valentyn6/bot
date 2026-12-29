@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from ..db import Database
@@ -24,6 +24,9 @@ def is_internal_transfer(description: str) -> bool:
 
 def is_personal_transfer(description: str, mcc: int | None = None) -> bool:
     normalized = " ".join((description or "").casefold().split())
+    # Money transfer MCCs can accompany a person's name without any transfer wording.
+    if mcc in {4829, 6536, 6537, 6538, 6539, 6540}:
+        return True
     transfer_markers = (
         "переказ",
         "перерахування",
@@ -208,39 +211,19 @@ class FinanceService:
                 internal_transfer = is_internal_transfer(description) or bool(counter_iban and counter_iban in own_ibans)
                 rule = await self.db.matching_finance_rule(telegram_id, description, mcc)
                 category_name = category_for_mcc(mcc)
-                is_transfer = is_personal_transfer(description, mcc)
                 is_monthly_payment = "щомісячний платіж" in " ".join(description.casefold().split())
+                is_transfer = not is_monthly_payment and is_personal_transfer(description, mcc)
                 if internal_transfer:
                     category_id = None
-                elif is_transfer:
-                    category_id = category_ids.get("Перекази") or category_ids.get("Інше")
                 elif is_monthly_payment and category_ids.get("Обов'язковий платіж"):
                     category_id = category_ids["Обов'язковий платіж"]
                 elif rule:
                     category_id = rule["category_id"]
+                elif is_transfer:
+                    category_id = category_ids.get("Перекази") or category_ids.get("Інше")
                 else:
                     category_id = category_ids.get(category_name)
                 transaction_id = str(item.get("id") or "")
-                if internal_transfer and transaction_id:
-                    await self.db.mark_monobank_transaction_internal(
-                        telegram_id, stored["id"], transaction_id,
-                    )
-                elif is_transfer and transaction_id and category_ids.get("Перекази"):
-                    await self.db.reclassify_monobank_transfer_if_other(
-                        telegram_id,
-                        stored["id"],
-                        transaction_id,
-                        category_ids["Перекази"],
-                        category_ids.get("Інше"),
-                    )
-                elif is_monthly_payment and transaction_id and category_ids.get("Перекази") and category_ids.get("Обов'язковий платіж"):
-                    await self.db.reclassify_monobank_category_if_current(
-                        telegram_id,
-                        stored["id"],
-                        transaction_id,
-                        category_ids["Обов'язковий платіж"],
-                        category_ids["Перекази"],
-                    )
                 saved = await self.db.add_finance_transaction(
                     telegram_id,
                     {
@@ -255,7 +238,7 @@ class FinanceService:
                         "mcc": mcc,
                         "category_id": category_id,
                         "source": "monobank",
-                        "occurred_at": datetime.fromtimestamp(item.get("time", 0)).isoformat(timespec="seconds"),
+                        "occurred_at": datetime.fromtimestamp(item.get("time", 0), timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
                     },
                 )
                 imported += int(saved is not None)
@@ -349,7 +332,7 @@ class FinanceService:
                 "amount_minor": -abs(amount_minor),
                 "description": description or "Готівкова витрата",
                 "source": "cash",
-                "occurred_at": datetime.now().isoformat(timespec="seconds"),
+                "occurred_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
             },
         )
         if transaction_id is None:

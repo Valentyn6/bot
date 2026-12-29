@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal, ROUND_FLOOR
 from math import ceil, isfinite
 from typing import Iterable
 
@@ -73,6 +74,10 @@ def _number(value: float, field: str) -> float:
 def _food_nutrient(food: FoodOption, nutrient: str, quantity: float) -> float:
     basis_value = _number(getattr(food, nutrient), nutrient)
     return basis_value * (quantity if food.unit == "шт" else quantity / 100)
+
+
+def _maximum_steps(maximum: float, step: float) -> int:
+    return int((Decimal(str(maximum)) / Decimal(str(step))).to_integral_value(rounding=ROUND_FLOOR))
 
 
 _GRAIN_NAME_MARKERS = (
@@ -168,7 +173,7 @@ def generate_day_plan(
             rule = meals_for_food[food_index].get(meal.key)
             if rule is None:
                 continue
-            maximum_steps = int(float(rule.maximum) // float(rule.step))
+            maximum_steps = _maximum_steps(rule.maximum, rule.step)
             # A zero minimum means optional; a selected item must still have a
             # positive amount, so it cannot satisfy a required meal at zero.
             minimum_steps = max(1, int(ceil(float(rule.minimum) / float(rule.step) - 1e-9)))
@@ -206,7 +211,7 @@ def generate_day_plan(
         upper_bound = 0
         for (food_index, meal_key), _ in variables.items():
             rule = meals_for_food[food_index][meal_key]
-            max_steps = int(float(rule.maximum) // float(rule.step))
+            max_steps = _maximum_steps(rule.maximum, rule.step)
             upper_bound += coefficients[(food_index, meal_key, nutrient)] * max_steps
         difference = model.new_int_var(0, max(upper_bound + target_scaled, 1), f"difference_{nutrient}")
         model.add(expression - target_scaled <= difference)
@@ -224,7 +229,7 @@ def generate_day_plan(
         if meal_target <= 0 or not meal_terms[meal.key]:
             continue
         max_meal = sum(
-            coefficients[(food_index, meal.key, "calories")] * int(float(meals_for_food[food_index][meal.key].maximum) // float(meals_for_food[food_index][meal.key].step))
+            coefficients[(food_index, meal.key, "calories")] * _maximum_steps(meals_for_food[food_index][meal.key].maximum, meals_for_food[food_index][meal.key].step)
             for (food_index, meal_key) in variables
             if meal_key == meal.key
         )
@@ -242,7 +247,7 @@ def generate_day_plan(
         if rule.preferred is None:
             continue
         preferred_steps = round(float(rule.preferred) / float(rule.step))
-        max_steps = int(float(rule.maximum) // float(rule.step))
+        max_steps = _maximum_steps(rule.maximum, rule.step)
         distance = model.new_int_var(0, max(max_steps, preferred_steps), f"preferred_{food_index}_{meal_key}")
         model.add(quantity - preferred_steps <= distance)
         model.add(preferred_steps - quantity <= distance)

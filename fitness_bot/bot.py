@@ -28,6 +28,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from .calculations import calculate_targets, food_totals, is_profile_training_day, is_training_day, normalize_date, parse_number, weekly_activity, weekly_activity_by_day_type, weight_stats
 from .charts import activity_chart, weight_chart
 from .chart_delivery import remove_last_graph, send_graph
+from .reminder_delivery import deliver_reminder
+from .dialog_storage import DialogStorage
 from .config import Settings
 from .db import Database
 from .backup import BackupError, make_backup_archive, read_backup_archive
@@ -42,6 +44,13 @@ from .reflection import router as reflection_router
 from .reflection.router import configure as configure_reflection
 from .training.router import configure as configure_training, router as training_router
 from .time_utils import APP_TIMEZONE, local_today
+
+_solver_slots = asyncio.Semaphore(2)
+
+
+async def solve_nutrition_plan(*args, **kwargs):
+    async with _solver_slots:
+        return await asyncio.to_thread(generate_day_plan, *args, **kwargs)
 
 
 router = Router()
@@ -1113,7 +1122,7 @@ async def generate_custom_nutrition_day(
     if not meals:
         result = PlanResult("infeasible", message="Спочатку створіть хоча б один прийом їжі.")
     else:
-        result = generate_day_plan(
+        result = await solve_nutrition_plan(
             foods, targets, meal_options,
             allow_food_repeats=bool(profile["nutrition_allow_duplicates"]),
         )
@@ -1795,7 +1804,7 @@ async def nutrition_plan_generate(callback: CallbackQuery) -> None:
         "carbs": float(calculated_targets["carbs"]),
     }
     try:
-        result = generate_day_plan(foods, targets, meal_options)
+        result = await solve_nutrition_plan(foods, targets, meal_options)
     except (ValueError, KeyError) as exc:
         await callback.answer(f"Не вдалося скласти меню: {exc}", show_alert=True)
         return
@@ -3026,7 +3035,10 @@ async def select_profile_sex(callback: CallbackQuery) -> None:
 async def profile_value(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     profile = await account_profile(message.from_user.id)
-    value = message.text.strip()
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Надішліть текстове значення.")
+        return
     try:
         if data["field"] == "name":
             await state.clear()
@@ -3347,7 +3359,11 @@ async def food_meal(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer("Самостійне ведення раціону не дозволене.")
         return
-    await state.update_data(meal=message.text.strip())
+    meal = (message.text or "").strip()
+    if not meal:
+        await message.answer("Надішліть назву прийому їжі текстом.")
+        return
+    await state.update_data(meal=meal)
     await state.set_state(InputFlow.food_product)
     data = await state.get_data()
     await show_food_choices(message, message.from_user.id, data.get("diet_type", DIET_REST))
@@ -3542,7 +3558,7 @@ async def product_name(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer("Продукти додає лише адміністратор.")
         return
-    name = message.text.strip()
+    name = (message.text or "").strip()
     if not name or len(name) > 255:
         await message.answer("Назва має містити від 1 до 255 символів.")
         return
@@ -3558,7 +3574,7 @@ async def product_macros(message: Message, state: FSMContext) -> None:
         await message.answer("Продукти додає лише адміністратор.")
         return
     try:
-        values = [parse_number(item) for item in message.text.split()]
+        values = [parse_number(item) for item in (message.text or "").split()]
         if len(values) != 4 or min(values) < 0:
             raise ValueError
         await state.update_data(protein=values[0], fat=values[1], carbs=values[2], calories=values[3])
@@ -3574,7 +3590,7 @@ async def product_unit(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer("Продукти додає лише адміністратор.")
         return
-    unit = message.text.strip().lower()
+    unit = (message.text or "").strip().lower()
     if unit not in {"г", "мл", "шт"}:
         await message.answer("Одиниця має бути: г, мл або шт.")
         return
@@ -3908,12 +3924,11 @@ async def reminder_loop(bot: Bot) -> None:
                     if not claimed:
                         continue
                     text = await daily_report(user_id, now.date())
-                    await bot.send_message(
-                        user_id,
-                        text,
-                        reply_markup=reports_markup(),
-                        parse_mode="HTML",
-                    )
+                    outcome = await deliver_reminder(lambda: bot.send_message(
+                        user_id, text, reply_markup=reports_markup(), parse_mode="HTML",
+                    ))
+                    if outcome != "sent":
+                        logging.warning("Daily summary delivery %s for user %s", outcome, user_id)
                 except Exception:
                     logging.exception("Could not send scheduled daily summary to user %s", user_id)
             try:
@@ -3926,12 +3941,14 @@ async def reminder_loop(bot: Bot) -> None:
                     claimed = await db.claim_habit_reminder(habit["id"], habit["telegram_id"], time_value, local_date)
                     if not claimed:
                         continue
-                    await bot.send_message(
+                    outcome = await deliver_reminder(lambda: bot.send_message(
                         int(habit["telegram_id"]),
                         f"🔁 Нагадування про звичку: <b>{escape(habit['name'])}</b>\n\nВідкрийте «Цілі та звички», щоб відмітити виконання.",
                         reply_markup=buttons([[('🎯 Цілі та звички', 'goals:menu')]]),
                         parse_mode="HTML",
-                    )
+                    ))
+                    if outcome != "sent":
+                        logging.warning("Habit reminder delivery %s for habit %s", outcome, habit["id"])
                 except Exception:
                     logging.exception("Could not send habit reminder %s to user %s", habit["id"], habit["telegram_id"])
         next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
@@ -4016,7 +4033,7 @@ async def main() -> None:
         maintenance_changed = asyncio.Event()
         configure_goals(db, reminder_wakeup)
         reminder_task = asyncio.create_task(reminder_loop(bot), name="daily-summary-reminders")
-        dispatcher = Dispatcher()
+        dispatcher = Dispatcher(storage=DialogStorage(settings.database_path))
         dispatcher.message.outer_middleware(WhitelistMiddleware())
         dispatcher.callback_query.outer_middleware(WhitelistMiddleware())
         dispatcher.include_router(router)
