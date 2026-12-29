@@ -1202,6 +1202,38 @@ class Database:
         )).fetchall()
         return [row["session_date"] for row in rows]
 
+    async def insight_training_rows(self, profile_id: int, start: str, end: str):
+        return await (await self._db().execute(
+            "SELECT s.session_date, l.exercise_name, l.weight FROM training_sessions s "
+            "LEFT JOIN training_exercise_logs l ON l.session_id=s.id "
+            "WHERE s.profile_id=? AND s.session_date BETWEEN ? AND ? ORDER BY s.session_date",
+            (profile_id, start, end),
+        )).fetchall()
+
+    async def insight_training_peaks(self, profile_id: int, before: str):
+        return await (await self._db().execute(
+            "SELECT l.exercise_name, MAX(l.weight) AS peak FROM training_exercise_logs l "
+            "JOIN training_sessions s ON s.id=l.session_id "
+            "WHERE s.profile_id=? AND s.session_date<? AND l.weight>0 GROUP BY l.exercise_name",
+            (profile_id, before),
+        )).fetchall()
+
+    async def insight_expenses(self, telegram_id: int, start: str, end: str):
+        lower, upper = local_date_range_utc_naive(start, end)
+        return await (await self._db().execute(
+            "SELECT description, amount_minor, currency_code, occurred_at FROM finance_transactions "
+            "WHERE telegram_id=? AND is_internal_transfer=0 AND amount_minor<0 "
+            "AND occurred_at>=? AND occurred_at<? ORDER BY occurred_at",
+            (telegram_id, lower, upper),
+        )).fetchall()
+
+    async def insight_habit_logs(self, telegram_id: int, start: str, end: str):
+        return await (await self._db().execute(
+            "SELECT l.log_date, l.completed FROM habit_logs l JOIN habits h ON h.id=l.habit_id "
+            "WHERE h.telegram_id=? AND l.log_date BETWEEN ? AND ?",
+            (telegram_id, start, end),
+        )).fetchall()
+
     async def food_period(self, profile_id: int, start_date: str, end_date: str) -> list[aiosqlite.Row]:
         return await (await self._db().execute(
             "SELECT l.*, f.name, f.protein, f.fat, f.carbs, f.calories, f.unit "

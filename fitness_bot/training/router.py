@@ -12,6 +12,7 @@ from ..calculations import parse_number
 from ..charts import exercise_progress_chart
 from ..chart_delivery import send_graph
 from ..db import Database
+from ..insights import progress_text, training_progress
 from ..time_utils import local_today
 from .states import TrainingFlow
 
@@ -164,12 +165,27 @@ async def render_program(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.extend([
         [("✏️ Назва програми", "training:edit-title")],
         [("📚 Історія прогресу", "training:history")],
+        [("📈 Аналіз прогресу", "training:insights")],
         [("📚 База вправ", "training:catalog"), ("➕ Власна вправа", "training:custom-new")],
         [("➕ Додати тренувальний день", "training:new-day")],
         [("🗑 Видалити програму", "training:delete")],
         [("← До спорту і раціону", "sport:menu")],
     ])
     return "\n".join(lines).strip(), kb(rows)
+
+
+@router.callback_query(F.data == "training:insights")
+async def training_insights(callback: CallbackQuery) -> None:
+    if not await allowed(callback.from_user.id):
+        return
+    pid = await profile_id(callback.from_user.id)
+    end = local_today()
+    start = (end - timedelta(days=29)).isoformat()
+    rows = await db().insight_training_rows(pid, start, end.isoformat())
+    peaks = await db().insight_training_peaks(pid, start)
+    await callback.message.edit_text(progress_text(training_progress(rows, peaks)), parse_mode="HTML",
+                                     reply_markup=kb([[('← До програми', 'training:menu')]]))
+    await callback.answer()
 
 
 async def show(callback: CallbackQuery) -> None:

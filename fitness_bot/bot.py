@@ -34,6 +34,7 @@ from .config import Settings
 from .db import Database
 from .backup import BackupError, make_backup_archive, read_backup_archive
 from .import_health import ImportErrorMessage, parse_food_database, parse_health_export
+from .insights import sleep_patterns, training_progress
 from .nutrition_planner import FoodOption, MealFoodRule, MealOption, PlanResult, MEAL_LABELS, generate_day_plan, rotate_grains_by_date
 from .logger_config import setup_logging
 from .finance import router as finance_router
@@ -338,6 +339,7 @@ def reports_markup() -> InlineKeyboardMarkup:
         [('📅 Підсумок дня', 'reports:today')],
         [('🗓 Огляд за 7 днів', 'reports:week')],
         [('📆 Підсумок місяця', 'reports:month')],
+        [('🔎 Особисті закономірності', 'reports:patterns')],
         [('← До спорту і раціону', 'sport:menu')],
     ])
 
@@ -431,6 +433,11 @@ async def weekly_report(user_id: int, report_end: date | None = None) -> str:
     total_active = sum(float(row['active_calories']) for row in activities)
     sleeps = await db.sleeps_between(profile['id'], start_key, end_key)
     sleep_rows = [row for row in sleeps if row['asleep_sec'] > 0]
+    training_rows = await db.insight_training_rows(profile['id'], start_key, end_key)
+    training_days = {row['session_date'] for row in training_rows}
+    progress = training_progress(training_rows, await db.insight_training_peaks(profile['id'], start_key))
+    reflections = await db.reflection_entries_between(user_id, start_key, end_key)
+    weights = [r for r in await db.weights(profile['id']) if start_key <= r['log_date'] <= end_key]
     habits = await db.habit_period_summary(user_id, start_key, end_key)
     finance = await db.finance_report_summary(user_id, start_key, end_key)
     previous_finance_start = (start - timedelta(days=7)).isoformat()
@@ -457,6 +464,18 @@ async def weekly_report(user_id: int, report_end: date | None = None) -> str:
     if sleep_rows:
         avg_sleep = sum(float(row['asleep_sec']) for row in sleep_rows) / len(sleep_rows) / 3600
         lines.append(f"😴 <b>Сон:</b> у середньому {avg_sleep:.1f} год за {len(sleep_rows)} ночей з даними")
+    if weights:
+        lines.append(f"⚖️ <b>Вага:</b> {weights[-1]['weight']:g} кг · {len(weights)} вимірювань за тиждень" +
+                     (f" · зміна {weights[-1]['weight'] - weights[0]['weight']:+.1f} кг" if len(weights) > 1 else ""))
+    lines.append(f"🏋️ <b>Тренування:</b> позначено у {len(training_days)} дн. · "
+                 f"нових максимумів за період: {sum(r['new_record'] for r in progress)}.")
+    changes = [r for r in progress if r['count'] >= 2 and r['last'] != r['first']]
+    for r in changes[:3]:
+        lines.append(f"• {escape(r['name'])} · {r['first']:g} → {r['last']:g} кг")
+    moods = [int(r['mood']) for r in reflections if r['mood'] is not None]
+    if reflections:
+        lines.append(f"🪞 <b>Рефлексія:</b> {len(reflections)} записів" +
+                     (f" · настрій {sum(moods) / len(moods):.1f}/5" if moods else ""))
     if habits['habits']:
         habit_rate = round(habits['completed'] / habits['opportunities'] * 100) if habits['opportunities'] else 0
         lines.append(
@@ -483,6 +502,12 @@ async def weekly_report(user_id: int, report_end: date | None = None) -> str:
             insights.append(f"У дні з даними ви проходили в середньому {avg_steps:,.0f} кроків.")
         elif activity_days >= 3:
             insights.append(f"Активність записана за {activity_days} дні; середнє — {avg_steps:,.0f} кроків. Коротка прогулянка може допомогти додати рух у спокійніші дні.")
+    if sleep_rows and len(sleep_rows) >= 3:
+        avg_sleep = sum(float(row['asleep_sec']) for row in sleep_rows) / len(sleep_rows) / 3600
+        if avg_sleep < 7:
+            insights.append("Середній записаний сон менший за 7 годин. За можливості залиште більше часу на відпочинок.")
+    if any(r['plateau'] for r in progress):
+        insights.append("У деяких вправах максимум давно не зростав. Перевірте техніку й відновлення перед збільшенням ваги.")
     if habits['habits'] and habits['opportunities']:
         if habit_rate >= 80:
             insights.append("Звички виконувалися регулярно — спробуйте зберегти цей темп наступного тижня.")
@@ -501,8 +526,11 @@ async def weekly_report(user_id: int, report_end: date | None = None) -> str:
                     f"Витрати {direction} на {abs(change_percent)}% проти попередніх 7 днів "
                     f"({money(current_spending, currency)} проти {money(old_spending, currency)})."
                 )
-    if insights:
-        lines.extend(["\n💡 <b>Що помітно</b>", *[f"• {escape(item)}" for item in insights[:3]]])
+    if food_days and food_days < 7:
+        insights.insert(0, "Для точнішого середнього раціону спробуйте додавати записи щодня.")
+    if not insights:
+        insights.append("Продовжуйте записувати дані, щоб наступного тижня було з чим порівняти.")
+    lines.extend(["\n💡 <b>Що помітно</b>", *[f"• {escape(item)}" for item in insights[:3]]])
     return "\n".join(lines)
 
 
@@ -2425,6 +2453,33 @@ async def monthly_report_callback(callback: CallbackQuery) -> None:
         reply_markup=reports_markup(),
         parse_mode="HTML",
     )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "reports:patterns")
+async def patterns_callback(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    user_id = callback.from_user.id
+    profile = await account_profile(user_id)
+    end = local_today()
+    start = end - timedelta(days=29)
+    start_key, end_key = start.isoformat(), end.isoformat()
+    sleeps = await db.sleeps_between(profile['id'], (start - timedelta(days=1)).isoformat(),
+                                     (end - timedelta(days=1)).isoformat())
+    activity = await db.activities_between(profile['id'], start_key, end_key)
+    sessions = await db.insight_training_rows(profile['id'], start_key, end_key)
+    reflections = await db.reflection_entries_between(user_id, start_key, end_key)
+    food = report_food_rows(profile, await db.food_period(profile['id'], start_key, end_key), activity)
+    habits = await db.insight_habit_logs(user_id, start_key, end_key)
+    patterns = sleep_patterns(sleeps, activity, sessions, reflections, food, habits)
+    lines = ["🔎 <b>Особисті закономірності · 30 днів</b>", ""]
+    if patterns:
+        lines.extend(f"• {escape(item)}" for item in patterns)
+    else:
+        lines.append("Поки замало зіставних записів. Для порівняння потрібно щонайменше 3 дні після сну менш як 7 год і 3 дні після сну від 7 год.")
+    lines.append("\n<i>Ніч зіставляється з наступним днем. Середні за записаними днями показують можливі зв’язки, які не доводять причинності. Неповні записи можуть спотворювати результат.</i>")
+    await callback.message.edit_text("\n".join(lines), reply_markup=reports_markup(), parse_mode="HTML")
     await callback.answer()
 
 

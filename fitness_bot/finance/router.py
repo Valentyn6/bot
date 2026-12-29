@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -11,6 +12,8 @@ from ..calculations import parse_number
 from ..charts import expense_category_chart
 from ..chart_delivery import remove_last_graph, send_graph
 from ..db import Database
+from ..insights import recurring_payments
+from ..time_utils import APP_TIMEZONE, local_today
 from .service import FinanceService
 from .states import BudgetFlow, CardAliasFlow, CashFlow, CustomCategoryFlow, FinanceTokenFlow
 
@@ -53,7 +56,7 @@ def dashboard_menu(uncategorized: int = 0) -> InlineKeyboardMarkup:
     rows = [
         [("🔄 Синхронізувати Monobank", "finance:sync")],
         [("💳 Рахунки", "finance:accounts"), ("📋 Операції", "finance:transactions")],
-        [("📊 Динаміка", "finance:comparison")],
+        [("📊 Динаміка", "finance:comparison"), ("🗓 Прогноз платежів", "finance:forecast")],
         [("📊 Діаграма витрат", "finance:spending-chart")],
         [("➕ Готівкова витрата", "finance:cash")],
         [("🔁 Повторити витрату", "finance:repeat-cash")],
@@ -299,6 +302,7 @@ async def finance_menu(callback: CallbackQuery) -> None:
                 [('➕ Готівкова витрата', 'finance:cash')],
                 [('🔁 Повторити витрату', 'finance:repeat-cash')],
                 [('📊 Діаграма витрат', 'finance:spending-chart')],
+                [('🗓 Прогноз платежів', 'finance:forecast')],
                 [('← Головне меню', 'home')],
             ]),
             parse_mode="HTML",
@@ -311,6 +315,50 @@ async def finance_menu(callback: CallbackQuery) -> None:
         await callback.answer(f"Не вдалося завантажити dashboard: {exc}", show_alert=True)
         return
     await callback.message.edit_text(dashboard_text(data), reply_markup=dashboard_menu(data["summary"]["uncategorized"]), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "finance:forecast")
+async def finance_forecast(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    today = local_today()
+    raw = await _db.insight_expenses(callback.from_user.id, (today - timedelta(days=180)).isoformat(), today.isoformat())
+    rows = []
+    for row in raw:
+        stamp = datetime.fromisoformat(row['occurred_at'])
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        rows.append({**dict(row), 'local_date': stamp.astimezone(APP_TIMEZONE).date().isoformat()})
+    payments = recurring_payments(rows, today)
+    lines = ["🗓 <b>Прогноз платежів · 30 днів</b>", ""]
+    if not payments:
+        lines.append("Регулярних платежів поки не виявлено. Потрібні щонайменше два схожі щомісячні або три щотижневі списання.")
+    else:
+        totals = {}
+        for p in payments[:30]:
+            lines.append(f"• {p['date']:%d.%m} · {escape(p['name'])} · {money(p['amount'], p['currency'])}")
+        if len(payments) > 30:
+            lines.append(f"Ще прогнозованих платежів: {len(payments) - 30}.")
+        for p in payments:
+            totals[p['currency']] = totals.get(p['currency'], 0) + p['amount']
+        lines.append("\n<b>Очікувані списання</b>")
+        for code, amount in sorted(totals.items()):
+            lines.append(f"• {money(amount, code)}")
+    accounts = await _db.finance_accounts(callback.from_user.id)
+    balances = {}
+    for row in accounts:
+        if row['balance_minor'] is not None:
+            code = int(row['currency_code'])
+            balances[code] = balances.get(code, 0) + int(row['balance_minor'])
+    if balances:
+        lines.append("\n<b>Орієнтир залишку після цих платежів</b>")
+        for code, balance in sorted(balances.items()):
+            spent = sum(p['amount'] for p in payments if p['currency'] == code)
+            lines.append(f"• {money(balance, code)} → {money(balance - spent, code)}")
+        lines.append("<i>За останніми збереженими залишками карток, без скарбничок. Закриті картки можуть бути в кеші.</i>")
+    lines.append("\n<i>Оцінка за історією схожих списань. Майбутні доходи й інші витрати не враховані. Дати та суми можуть змінитися.</i>")
+    await callback.message.edit_text('\n'.join(lines), parse_mode="HTML", reply_markup=keyboard([[('← До фінансів', 'finance:menu')]]))
     await callback.answer()
 
 
