@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from ..calculations import parse_number
-from ..charts import expense_category_chart
+from ..charts import daily_expenses_chart, expense_category_chart
 from ..chart_delivery import remove_last_graph, send_graph
 from ..db import Database
 from ..insights import payment_candidates, project_payments
@@ -57,7 +57,7 @@ def dashboard_menu(uncategorized: int = 0) -> InlineKeyboardMarkup:
         [("🔄 Синхронізувати Monobank", "finance:sync")],
         [("💳 Рахунки", "finance:accounts"), ("📋 Операції", "finance:transactions")],
         [("📊 Динаміка", "finance:comparison"), ("🗓 Прогноз платежів", "finance:forecast")],
-        [("📊 Діаграма витрат", "finance:spending-chart")],
+        [("📊 Діаграма витрат", "finance:spending-chart"), ("📈 За днями", "finance:daily-chart")],
         [("➕ Готівкова витрата", "finance:cash")],
         [("🔁 Повторити витрату", "finance:repeat-cash")],
         [("⚙️ Налаштування фінансів", "finance:settings")],
@@ -302,6 +302,7 @@ async def finance_menu(callback: CallbackQuery) -> None:
                 [('➕ Готівкова витрата', 'finance:cash')],
                 [('🔁 Повторити витрату', 'finance:repeat-cash')],
                 [('📊 Діаграма витрат', 'finance:spending-chart')],
+                [('📈 Витрати за днями', 'finance:daily-chart')],
                 [('🗓 Прогноз платежів', 'finance:forecast')],
                 [('← Головне меню', 'home')],
             ]),
@@ -638,6 +639,56 @@ async def spending_chart(callback: CallbackQuery, state: FSMContext) -> None:
         parse_mode="HTML",
     )
     await callback.answer()
+
+
+async def show_daily_chart(callback: CallbackQuery, code: int, rows, start, end) -> None:
+    selected = [r for r in rows if r['currency_code'] == code]
+    if not selected:
+        await callback.answer('За цей місяць витрат у вибраній валюті немає.', show_alert=True)
+        return
+    path = daily_expenses_chart(selected, code, start, end)
+    try:
+        await send_graph(callback, _db, path, f'daily_expenses_{code}.png',
+                         f'📈 Витрати за днями · {currency_label(code)} · поточний місяць', as_photo=True)
+    finally:
+        path.unlink(missing_ok=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data == 'finance:daily-chart')
+async def daily_chart(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    end = local_today()
+    start = end.replace(day=1)
+    rows = await _db.daily_finance_expenses(callback.from_user.id, start.isoformat(), end.isoformat())
+    codes = sorted({r['currency_code'] for r in rows})
+    if not codes:
+        await callback.answer('За поточний місяць витрат ще немає.', show_alert=True)
+        return
+    if len(codes) == 1:
+        await show_daily_chart(callback, codes[0], rows, start, end)
+        return
+    buttons = [[(currency_label(code), f'finance:daily-chart:{code}')] for code in codes]
+    buttons.append([('← До фінансів', 'finance:menu')])
+    await callback.message.edit_text('📈 <b>Витрати за днями</b>\n\nОберіть валюту.', parse_mode='HTML',
+                                     reply_markup=keyboard(buttons))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('finance:daily-chart:'))
+async def daily_chart_currency(callback: CallbackQuery) -> None:
+    if not await allowed(callback):
+        return
+    try:
+        code = int(callback.data.rsplit(':', 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer('Некоректна валюта.', show_alert=True)
+        return
+    end = local_today()
+    start = end.replace(day=1)
+    rows = await _db.daily_finance_expenses(callback.from_user.id, start.isoformat(), end.isoformat())
+    await show_daily_chart(callback, code, rows, start, end)
 
 
 @router.callback_query(F.data.startswith("finance:spending-chart:"))

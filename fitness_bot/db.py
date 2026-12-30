@@ -1346,6 +1346,27 @@ class Database:
             (telegram_id, lower, upper),
         )).fetchall()
 
+    async def daily_finance_expenses(self, telegram_id: int, start: str, end: str):
+        """Recorded expenses by Kyiv calendar day and currency, excluding transfers."""
+        from datetime import timezone
+        from .time_utils import APP_TIMEZONE
+
+        lower, upper = local_date_range_utc_naive(start, end)
+        rows = await (await self._db().execute(
+            "SELECT amount_minor, currency_code, occurred_at FROM finance_transactions "
+            "WHERE telegram_id=? AND is_internal_transfer=0 AND amount_minor<0 "
+            "AND occurred_at>=? AND occurred_at<? ORDER BY occurred_at", (telegram_id, lower, upper),
+        )).fetchall()
+        totals = {}
+        for row in rows:
+            stamp = datetime.fromisoformat(row['occurred_at'])
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            key = (stamp.astimezone(APP_TIMEZONE).date().isoformat(), int(row['currency_code']))
+            totals[key] = totals.get(key, 0) - int(row['amount_minor'])
+        return [{'log_date': day, 'currency_code': code, 'amount_minor': amount}
+                for (day, code), amount in sorted(totals.items())]
+
     async def recurring_decisions(self, telegram_id: int) -> dict[str, str]:
         rows = await (await self._db().execute(
             "SELECT candidate_key, decision FROM finance_recurring_decisions WHERE telegram_id=?", (telegram_id,),

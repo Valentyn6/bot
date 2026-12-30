@@ -74,6 +74,32 @@ def expense_category_chart(rows: list[dict[str, Any]], currency_code: int, perio
     return path
 
 
+def daily_expenses_chart(rows: list[dict[str, Any]], currency_code: int, start, end) -> Path:
+    from datetime import timedelta
+    import matplotlib.dates as mdates
+
+    symbol = {980: '₴', 840: '$', 978: '€', 826: '£'}.get(int(currency_code), str(currency_code))
+    totals = {row['log_date']: int(row['amount_minor']) / 100 for row in rows}
+    days = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+    values = [totals.get(day.isoformat(), 0) for day in days]
+    handle = NamedTemporaryFile(prefix='finance_daily_', suffix='.png', delete=False)
+    path = Path(handle.name)
+    handle.close()
+    fig, axis = plt.subplots(figsize=(10, 4.8))
+    axis.plot(days, values, marker='o', linewidth=2, markersize=4, color='#176b87')
+    axis.fill_between(days, values, alpha=.10, color='#176b87')
+    axis.set_title('Загальні витрати за днями · поточний місяць')
+    axis.set_ylabel(f'Витрати, {symbol}')
+    axis.set_ylim(bottom=0)
+    axis.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=10))
+    axis.xaxis.set_major_formatter(mdates.DateFormatter('%d.%m'))
+    axis.grid(alpha=.25)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def exercise_progress_chart(rows: list[Any], exercise_name: str) -> Path:
     handle = NamedTemporaryFile(prefix="training_", suffix=".png", delete=False)
     path = Path(handle.name)
