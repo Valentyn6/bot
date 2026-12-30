@@ -35,6 +35,7 @@ from .db import Database
 from .backup import BackupError, make_backup_archive, read_backup_archive
 from .import_health import ImportErrorMessage, parse_food_database, parse_health_export
 from .insights import sleep_patterns, training_progress
+from .personal_coach import EXPERIMENTS, experiment_result, recommendation
 from .nutrition_planner import FoodOption, MealFoodRule, MealOption, PlanResult, MEAL_LABELS, generate_day_plan, rotate_grains_by_date
 from .logger_config import setup_logging
 from .finance import router as finance_router
@@ -147,6 +148,7 @@ class InputFlow(StatesGroup):
     import_workout = State()
     manual_activity = State()
     daily_summary_time = State()
+    coach_time = State()
     backup_schedule = State()
     backup_restore_upload = State()
     backup_restore_confirm = State()
@@ -340,6 +342,8 @@ def reports_markup() -> InlineKeyboardMarkup:
         [('🗓 Огляд за 7 днів', 'reports:week')],
         [('📆 Підсумок місяця', 'reports:month')],
         [('🔎 Особисті закономірності', 'reports:patterns')],
+        [('🧪 Особисті експерименти', 'coach:experiments')],
+        [('💡 Рекомендація', 'coach:recommend')],
         [('← До спорту і раціону', 'sport:menu')],
     ])
 
@@ -352,6 +356,8 @@ def settings_markup(daily_summary_time: str | None) -> InlineKeyboardMarkup:
     else:
         rows.insert(0, [('🔔 Увімкнути нагадування', 'settings:report-time')])
     rows.append([('← Головне меню', 'home')])
+    rows.insert(-1, [('💡 Сповіщення рекомендацій', 'coach:settings')])
+    rows.insert(-1, [('🔔 Перевірити сповіщення', 'coach:test')])
     return buttons(rows)
 
 
@@ -2483,6 +2489,201 @@ async def patterns_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+async def coach_recommendation(user_id: int, today: date):
+    profile = await account_profile(user_id)
+    start = today - timedelta(days=6)
+    sleeps = await db.sleeps_between(profile['id'], start.isoformat(), today.isoformat())
+    activities = await db.activities_between(profile['id'], start.isoformat(), today.isoformat())
+    habits = await db.habit_period_summary(user_id, start.isoformat(), today.isoformat())
+    finance = await db.finance_report_summary(user_id, start.isoformat(), today.isoformat())
+    previous = await db.finance_report_summary(user_id, (start - timedelta(days=7)).isoformat(),
+                                                (start - timedelta(days=1)).isoformat())
+    muted = await db.recommendation_mutes(user_id, today.isoformat())
+    return recommendation(today, sleeps, activities, habits, finance, previous, muted)
+
+
+def coach_recommendation_view(item):
+    rows = []
+    if item:
+        topic, message = item
+        rows.append([('✅ Корисно', 'coach:feedback:yes'), ('🚫 Неактуально', f'coach:feedback:{topic}')])
+        text = f"💡 <b>Рекомендація</b>\n\n{escape(message)}"
+    else:
+        text = '💡 <b>Рекомендація</b>\n\nПоки недостатньо даних для персональної рекомендації.'
+    rows.append([('← До підсумків', 'reports:menu')])
+    return text, buttons(rows)
+
+
+@router.callback_query(F.data == 'coach:recommend')
+async def coach_recommend(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    text, markup = coach_recommendation_view(await coach_recommendation(callback.from_user.id, local_today()))
+    await callback.message.edit_text(text, reply_markup=markup, parse_mode='HTML')
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('coach:feedback:'))
+async def coach_feedback(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    topic = callback.data.rsplit(':', 1)[1]
+    if topic in {'sleep', 'steps', 'habits', 'finance'}:
+        await db.mute_recommendation(callback.from_user.id, topic, (local_today() + timedelta(days=30)).isoformat())
+        await callback.answer('Цю тему приховано на 30 днів.')
+    else:
+        await callback.answer('Дякую!')
+
+
+@router.callback_query(F.data == 'coach:experiments')
+async def coach_experiments(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    experiments = await db.personal_experiments(callback.from_user.id)
+    rows = [[(f'➕ {label[0]}', f'coach:new:{kind}')] for kind, label in EXPERIMENTS.items()]
+    rows.extend([[(f"🧪 {EXPERIMENTS.get(e['kind'], ('Експеримент',))[0]} · {e['start_date']}",
+                   f"coach:exp:{e['id']}")] for e in experiments])
+    rows.append([('← До підсумків', 'reports:menu')])
+    await callback.message.edit_text('🧪 <b>Особисті експерименти</b>\n\nОберіть експеримент на 14 днів або відкрийте попередній.',
+                                     parse_mode='HTML', reply_markup=buttons(rows))
+    await callback.answer()
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('coach:new:'))
+async def coach_new(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    kind = callback.data.rsplit(':', 1)[1]
+    if kind not in EXPERIMENTS:
+        await callback.answer('Невідомий експеримент.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    today = local_today()
+    created = await db.create_experiment(callback.from_user.id, profile['id'], kind, today.isoformat(),
+                                         (today + timedelta(days=13)).isoformat())
+    await render_experiment(callback, (await db.personal_experiments(callback.from_user.id))[0]['id'])
+    await callback.answer('Експеримент створено.' if created else 'Такий експеримент уже триває.', show_alert=True)
+
+
+async def render_experiment(callback: CallbackQuery, experiment_id: int) -> None:
+    user_id = callback.from_user.id
+    experiments = await db.personal_experiments(user_id)
+    experiment = next((e for e in experiments if e['id'] == experiment_id), None)
+    if not experiment or experiment['kind'] not in EXPERIMENTS:
+        await callback.answer('Експеримент не знайдено.', show_alert=True)
+        return
+    checks = await db.experiment_checks(user_id, experiment_id)
+    start, end = experiment['start_date'], min(experiment['end_date'], local_today().isoformat())
+    mood_end = min(local_today(), date.fromisoformat(end) + timedelta(days=1)).isoformat()
+    moods = await db.reflection_entries_between(user_id, start, mood_end)
+    sleeps = await db.sleeps_between(experiment['profile_id'], start, end)
+    text = experiment_result(experiment, checks, moods, sleeps)
+    rows = []
+    if not experiment['stopped'] and start <= local_today().isoformat() <= experiment['end_date']:
+        rows.append([('✅ Було', f'coach:check:{experiment_id}:1'), ('⬜ Не було', f'coach:check:{experiment_id}:0')])
+        rows.append([('⏹ Завершити', f'coach:stop:{experiment_id}')])
+    rows.append([('← Експерименти', 'coach:experiments')])
+    await callback.message.edit_text(text + '\n\n' + escape(EXPERIMENTS[experiment['kind']][1]),
+                                     parse_mode='HTML', reply_markup=buttons(rows))
+
+
+@router.callback_query(F.data.startswith('coach:exp:'))
+async def coach_experiment(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    await render_experiment(callback, int(callback.data.rsplit(':', 1)[1]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('coach:check:'))
+async def coach_check(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    _, _, eid, value = callback.data.split(':')
+    if value not in {'0', '1'}:
+        await callback.answer('Некоректна відмітка.', show_alert=True)
+        return
+    ok = await db.experiment_check(callback.from_user.id, int(eid), local_today().isoformat(), int(value))
+    if not ok:
+        await callback.answer('Експеримент завершено або недоступний.', show_alert=True)
+        return
+    await render_experiment(callback, int(eid))
+    await callback.answer('Збережено')
+
+
+@router.callback_query(F.data.startswith('coach:stop:'))
+async def coach_stop(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    await db.stop_experiment(callback.from_user.id, int(callback.data.rsplit(':', 1)[1]))
+    await coach_experiments(callback)
+
+
+@router.callback_query(F.data == 'coach:settings')
+async def coach_settings(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    settings = await db.recommendation_settings(callback.from_user.id)
+    current = settings['send_time'] if settings else None
+    await callback.message.edit_text(f"🔔 <b>Рекомендації</b>\n\nЩоденне сповіщення · {current or 'вимкнено'} (час Києва)",
+        parse_mode='HTML', reply_markup=buttons([
+            [('🌅 09:00', 'coach:time:09:00'), ('🌙 20:00', 'coach:time:20:00')],
+            [('⏰ Інший час', 'coach:time-custom')],
+            [('🔕 Вимкнути', 'coach:time:off')], [('← Налаштування', 'settings:menu')]]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('coach:time:'))
+async def coach_time(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    value = callback.data.removeprefix('coach:time:')
+    if value not in {'09:00', '20:00', 'off'}:
+        await callback.answer('Некоректний час.', show_alert=True)
+        return
+    await db.set_recommendation_time(callback.from_user.id, None if value == 'off' else value)
+    if reminder_wakeup is not None:
+        reminder_wakeup.set()
+    await coach_settings(callback)
+
+
+@router.callback_query(F.data == 'coach:time-custom')
+async def coach_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if await access_denied(callback):
+        return
+    await state.set_state(InputFlow.coach_time)
+    await callback.message.edit_text('Введіть час за Києвом у форматі ГГ:ХХ, наприклад 18:30.',
+                                     reply_markup=buttons([[('✖️ Скасувати', 'coach:settings')]]))
+    await callback.answer()
+
+
+@router.message(InputFlow.coach_time)
+async def coach_time_received(message: Message, state: FSMContext) -> None:
+    if await access_denied(message):
+        await state.clear()
+        return
+    try:
+        value = datetime.strptime((message.text or '').strip(), '%H:%M').strftime('%H:%M')
+    except ValueError:
+        await message.answer('Введіть час у форматі ГГ:ХХ, наприклад 18:30.')
+        return
+    await db.set_recommendation_time(message.from_user.id, value)
+    await state.clear()
+    if reminder_wakeup is not None:
+        reminder_wakeup.set()
+    await message.answer(f'✅ Рекомендація щодня о {value} за Києвом.',
+                         reply_markup=buttons([[('← Налаштування', 'coach:settings')]]))
+
+
+@router.callback_query(F.data == 'coach:test')
+async def coach_test(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    await callback.bot.send_message(callback.from_user.id, '🔔 Тестове сповіщення від бота.', disable_notification=False)
+    await callback.answer('Тестове повідомлення надіслано.')
+
+
 @router.callback_query(F.data == "more")
 async def more_callback(callback: CallbackQuery) -> None:
     if await access_denied(callback):
@@ -3954,7 +4155,9 @@ async def reminder_loop(bot: Bot) -> None:
     last_checked_minute: str | None = None
     while True:
         schedule = await db.backup_schedule()
-        if await db.active_daily_summary_count() == 0 and await db.active_habit_reminder_count() == 0 and schedule["frequency"] == "off":
+        coach_enabled = await (await db._db().execute(
+            'SELECT 1 FROM personal_recommendations WHERE send_time IS NOT NULL LIMIT 1')).fetchone()
+        if await db.active_daily_summary_count() == 0 and await db.active_habit_reminder_count() == 0 and schedule["frequency"] == "off" and not coach_enabled:
             if reminder_wakeup is None:
                 await asyncio.sleep(3600)
             else:
@@ -4006,6 +4209,28 @@ async def reminder_loop(bot: Bot) -> None:
                         logging.warning("Habit reminder delivery %s for habit %s", outcome, habit["id"])
                 except Exception:
                     logging.exception("Could not send habit reminder %s to user %s", habit["id"], habit["telegram_id"])
+            try:
+                coach_users = await db.due_recommendations(time_value, local_date)
+            except Exception:
+                logging.exception('Could not check personal recommendations')
+                coach_users = []
+            for row in coach_users:
+                user_id = int(row['telegram_id'])
+                try:
+                    if not await db.claim_recommendation(user_id, time_value, local_date):
+                        continue
+                    item = await coach_recommendation(user_id, now.date())
+                    if item is None:
+                        continue
+                    topic, message = item
+                    outcome = await deliver_reminder(lambda: bot.send_message(
+                        user_id, f'💡 <b>Рекомендація дня</b>\n\n{escape(message)}', parse_mode='HTML',
+                        disable_notification=False, reply_markup=buttons([
+                            [('✅ Корисно', 'coach:feedback:yes'), ('🚫 Неактуально', f'coach:feedback:{topic}')]])))
+                    if outcome != 'sent':
+                        logging.warning('Personal recommendation delivery %s for user %s', outcome, user_id)
+                except Exception:
+                    logging.exception('Could not send personal recommendation to user %s', user_id)
         next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
         delay = max(0.05, (next_minute - datetime.now(kyiv)).total_seconds())
         await asyncio.sleep(delay)

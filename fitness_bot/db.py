@@ -38,6 +38,37 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     last_daily_summary_date TEXT,
     FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS personal_experiments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id INTEGER NOT NULL,
+    profile_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    stopped INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE,
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS experiment_checks (
+    experiment_id INTEGER NOT NULL,
+    log_date TEXT NOT NULL,
+    completed INTEGER NOT NULL CHECK(completed IN (0, 1)),
+    PRIMARY KEY(experiment_id, log_date),
+    FOREIGN KEY(experiment_id) REFERENCES personal_experiments(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS personal_recommendations (
+    telegram_id INTEGER PRIMARY KEY,
+    send_time TEXT,
+    last_sent_date TEXT,
+    FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS recommendation_feedback (
+    telegram_id INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    muted_until TEXT NOT NULL,
+    PRIMARY KEY(telegram_id, topic),
+    FOREIGN KEY(telegram_id) REFERENCES telegram_accounts(telegram_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS bot_chat_message_refs (
     telegram_id INTEGER NOT NULL,
     purpose TEXT NOT NULL,
@@ -1216,6 +1247,87 @@ class Database:
             "WHERE s.profile_id=? AND s.session_date BETWEEN ? AND ? ORDER BY s.session_date",
             (profile_id, start, end),
         )).fetchall()
+
+    async def personal_experiments(self, telegram_id: int):
+        return await (await self._db().execute(
+            "SELECT * FROM personal_experiments WHERE telegram_id=? ORDER BY id DESC LIMIT 20", (telegram_id,),
+        )).fetchall()
+
+    async def create_experiment(self, telegram_id: int, profile_id: int, kind: str, start: str, end: str) -> bool:
+        conn = self._db()
+        cursor = await conn.execute(
+            "INSERT INTO personal_experiments(telegram_id,profile_id,kind,start_date,end_date) "
+            "SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM personal_experiments "
+            "WHERE telegram_id=? AND kind=? AND stopped=0 AND end_date>=?)",
+            (telegram_id, profile_id, kind, start, end, telegram_id, kind, start),
+        )
+        await conn.commit()
+        return cursor.rowcount == 1
+
+    async def experiment_check(self, telegram_id: int, experiment_id: int, day: str, completed: int) -> bool:
+        conn = self._db()
+        cursor = await conn.execute(
+            "INSERT INTO experiment_checks(experiment_id,log_date,completed) "
+            "SELECT id,?,? FROM personal_experiments WHERE id=? AND telegram_id=? AND stopped=0 "
+            "AND start_date<=? AND end_date>=? "
+            "ON CONFLICT(experiment_id,log_date) DO UPDATE SET completed=excluded.completed",
+            (day, completed, experiment_id, telegram_id, day, day),
+        )
+        await conn.commit()
+        return cursor.rowcount == 1
+
+    async def experiment_checks(self, telegram_id: int, experiment_id: int):
+        return await (await self._db().execute(
+            "SELECT c.* FROM experiment_checks c JOIN personal_experiments e ON e.id=c.experiment_id "
+            "WHERE e.telegram_id=? AND e.id=? ORDER BY c.log_date", (telegram_id, experiment_id),
+        )).fetchall()
+
+    async def stop_experiment(self, telegram_id: int, experiment_id: int) -> bool:
+        cursor = await self._db().execute(
+            "UPDATE personal_experiments SET stopped=1 WHERE telegram_id=? AND id=?", (telegram_id, experiment_id),
+        )
+        await self._db().commit()
+        return cursor.rowcount == 1
+
+    async def recommendation_settings(self, telegram_id: int):
+        return await (await self._db().execute(
+            "SELECT * FROM personal_recommendations WHERE telegram_id=?", (telegram_id,),
+        )).fetchone()
+
+    async def set_recommendation_time(self, telegram_id: int, value: str | None):
+        await self._db().execute(
+            "INSERT INTO personal_recommendations(telegram_id,send_time) VALUES (?,?) "
+            "ON CONFLICT(telegram_id) DO UPDATE SET send_time=excluded.send_time", (telegram_id, value),
+        )
+        await self._db().commit()
+
+    async def due_recommendations(self, value: str, day: str):
+        return await (await self._db().execute(
+            "SELECT r.telegram_id FROM personal_recommendations r JOIN telegram_accounts a USING(telegram_id) "
+            "WHERE r.send_time=? AND (r.last_sent_date IS NULL OR r.last_sent_date<>?) "
+            "AND (a.access_status='approved' OR a.is_admin=1) AND a.access_status<>'banned'", (value, day),
+        )).fetchall()
+
+    async def claim_recommendation(self, telegram_id: int, value: str, day: str) -> bool:
+        cursor = await self._db().execute(
+            "UPDATE personal_recommendations SET last_sent_date=? WHERE telegram_id=? AND send_time=? "
+            "AND (last_sent_date IS NULL OR last_sent_date<>?)", (day, telegram_id, value, day),
+        )
+        await self._db().commit()
+        return cursor.rowcount == 1
+
+    async def recommendation_mutes(self, telegram_id: int, day: str) -> set[str]:
+        rows = await (await self._db().execute(
+            "SELECT topic FROM recommendation_feedback WHERE telegram_id=? AND muted_until>=?", (telegram_id, day),
+        )).fetchall()
+        return {r['topic'] for r in rows}
+
+    async def mute_recommendation(self, telegram_id: int, topic: str, until: str):
+        await self._db().execute(
+            "INSERT INTO recommendation_feedback(telegram_id,topic,muted_until) VALUES (?,?,?) "
+            "ON CONFLICT(telegram_id,topic) DO UPDATE SET muted_until=excluded.muted_until", (telegram_id, topic, until),
+        )
+        await self._db().commit()
 
     async def insight_training_peaks(self, profile_id: int, before: str):
         return await (await self._db().execute(
