@@ -250,7 +250,7 @@ async def source_values(profile, diet_type: str | None = None, as_of_date: date 
         elif not weights:
             warning = f"⚠️ Немає даних ваги — використано дефолт 71 кг. Активність: {round(activity)} ккал."
         elif not activities:
-            warning = f"⚠️ Немає даних активності — використано 0 ккал. Вага: {weight} кг."
+            warning = f"⚠️ Немає даних активності — використано 0 ккал. Вага: {weight:.1f} кг."
         return weight, activity, warning
     today = end_date.isoformat()
     today_activity = next((row for row in activities if row["log_date"] == today), None)
@@ -276,7 +276,7 @@ async def source_values(profile, diet_type: str | None = None, as_of_date: date 
     elif not weights:
         warning = f"⚠️ Немає даних ваги — використано дефолт 71 кг. Активність: {round(activity)} ккал."
     elif not activities:
-        warning = f"⚠️ Немає даних активності — використано 0 ккал. Вага: {weight} кг."
+        warning = f"⚠️ Немає даних активності — використано 0 ккал. Вага: {weight:.1f} кг."
     return weight, activity, warning
 
 
@@ -302,7 +302,7 @@ async def home_text(user_id: int) -> str:
         f"🎯 <b>Ціль на сьогодні ({day_type} день)</b>\n"
         f"🔥 {targets['total']} ккал\n"
         f"🥩 Білки {targets['protein']} г  ·  🥑 Жири {targets['fat']} г  ·  🍚 Вуглеводи {targets['carbs']} г\n\n"
-        f"⚖️ Вага <b>{weight:g} кг</b>  ·  ІМТ {targets['bmi']}\n"
+        f"⚖️ Вага <b>{weight:.1f} кг</b>  ·  ІМТ {targets['bmi']}\n"
         f"🎯 Режим: {profile['goal_mode']}  ·  {mode}\n"
         f"{warning}\n\n"
         "Оберіть розділ нижче, щоб продовжити."
@@ -474,7 +474,7 @@ async def weekly_report(user_id: int, report_end: date | None = None) -> str:
         avg_sleep = sum(float(row['asleep_sec']) for row in sleep_rows) / len(sleep_rows) / 3600
         lines.append(f"😴 <b>Сон:</b> у середньому {avg_sleep:.1f} год за {len(sleep_rows)} ночей з даними")
     if weights:
-        lines.append(f"⚖️ <b>Вага:</b> {weights[-1]['weight']:g} кг · {len(weights)} вимірювань за тиждень" +
+        lines.append(f"⚖️ <b>Вага:</b> {weights[-1]['weight']:.1f} кг · {len(weights)} вимірювань за тиждень" +
                      (f" · зміна {weights[-1]['weight'] - weights[0]['weight']:+.1f} кг" if len(weights) > 1 else ""))
     lines.append(f"🏋️ <b>Тренування:</b> позначено у {len(training_days)} дн. · "
                  f"нових максимумів за період: {sum(r['new_record'] for r in progress)}.")
@@ -3986,10 +3986,10 @@ async def food_yesterday(callback: CallbackQuery) -> None:
 async def weight_callback(callback: CallbackQuery) -> None:
     profile = await account_profile(callback.from_user.id)
     if profile["manual_mode"]:
-        text = f"⚖️ Поточна ручна вага: {profile['manual_weight'] or 71} кг\n🎯 Ціль: {profile['target_weight'] or 'не задана'} кг\nІсторія ваги з JSON-експортів не використовується."
+        text = f"⚖️ Поточна ручна вага: {profile['manual_weight'] or 71:.1f} кг\n🎯 Ціль: {profile['target_weight'] or 'не задана'} кг\nІсторія ваги з JSON-експортів не використовується."
         rows = await db.weights(profile["id"])
         if rows:
-            text += f"\nОстанній запис у базі: {rows[-1]['weight']:g} кг · {rows[-1]['log_date']}."
+            text += f"\nОстанній запис у базі: {rows[-1]['weight']:.1f} кг · {rows[-1]['log_date']}."
         text += "\nДля використання імпортованої ваги в розрахунках увімкніть авторежим у профілі."
     else:
         rows = await db.weights(profile["id"])
@@ -4003,7 +4003,7 @@ async def weight_callback(callback: CallbackQuery) -> None:
             )
             text = (
                 "⚖️ Історія ваги\n"
-                f"Поточна: {stats['current']} кг · Перша: {stats['first']} кг\n"
+                f"Поточна: {stats['current']:.1f} кг · Перша: {stats['first']:.1f} кг\n"
                 f"Зміна за весь період: {stats['change']:+.1f} кг\n"
                 f"Поточний темп за 30 днів: {pace_text} · До цілі: {stats['eta']}\n"
                 f"Вимірювань: {stats['count']} · Остання дата: {stats['last_date']}"
@@ -4124,7 +4124,7 @@ async def health_callback(callback: CallbackQuery) -> None:
         sleeps = await db.sleeps(profile["id"], 7)
         lines = ["🩺 <b>Здоровʼя за останні 7 днів</b>"]
         if weights:
-            lines.append(f"⚖️ Остання вага: {weights[-1]['weight']:g} кг")
+            lines.append(f"⚖️ Остання вага: {weights[-1]['weight']:.1f} кг")
         if activities:
             matching_rest = [row for row in activities if not is_profile_training_day(profile, row, date.fromisoformat(row["log_date"]))]
             matching_training = [row for row in activities if is_profile_training_day(profile, row, date.fromisoformat(row["log_date"]))]
