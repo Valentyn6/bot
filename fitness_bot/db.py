@@ -199,6 +199,22 @@ CREATE TABLE IF NOT EXISTS nutrition_auto_week_plans (
     UNIQUE(profile_id, start_date),
     FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS nutrition_week_adaptations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL,
+    plan_id INTEGER NOT NULL,
+    base_hash TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    days_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+    FOREIGN KEY(plan_id) REFERENCES nutrition_auto_week_plans(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS nutrition_adaptation_checks (
+    profile_id INTEGER PRIMARY KEY,
+    checked_date TEXT NOT NULL,
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS nutrition_plan_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     profile_id INTEGER NOT NULL,
@@ -250,6 +266,21 @@ CREATE TABLE IF NOT EXISTS sleep_log (
     max_heart REAL,
     min_heart REAL,
     PRIMARY KEY(profile_id, log_date),
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS health_sync_connections (
+    profile_id INTEGER PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_sync_at TEXT,
+    FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS health_sync_workouts (
+    profile_id INTEGER NOT NULL,
+    external_id TEXT NOT NULL,
+    log_date TEXT NOT NULL,
+    active_kcal REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(profile_id, external_id),
     FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS monobank_accounts (
@@ -498,6 +529,56 @@ class Database:
     def __init__(self, path: str):
         self.path = path
         self.conn: aiosqlite.Connection | None = None
+
+    async def set_health_sync_token(self, profile_id: int, token_hash: str, timestamp: str) -> None:
+        await self._db().execute(
+            "INSERT INTO health_sync_connections(profile_id,token_hash,created_at) VALUES (?,?,?) "
+            "ON CONFLICT(profile_id) DO UPDATE SET token_hash=excluded.token_hash,created_at=excluded.created_at",
+            (profile_id, token_hash, timestamp))
+        await self._db().commit()
+
+    async def health_sync_connection(self, profile_id: int):
+        return await (await self._db().execute(
+            "SELECT created_at,last_sync_at FROM health_sync_connections WHERE profile_id=?", (profile_id,))).fetchone()
+
+    async def health_sync_profile(self, token_hash: str):
+        return await (await self._db().execute(
+            "SELECT c.profile_id FROM health_sync_connections c JOIN profiles p ON p.id=c.profile_id "
+            "JOIN telegram_accounts a ON a.telegram_id=p.owner_telegram_id "
+            "WHERE c.token_hash=? AND a.access_status='approved'", (token_hash,))).fetchone()
+
+    async def disconnect_health_sync(self, profile_id: int) -> None:
+        await self._db().execute("DELETE FROM health_sync_connections WHERE profile_id=?", (profile_id,))
+        await self._db().commit()
+
+    async def finish_health_sync(self, profile_id: int, timestamp: str) -> None:
+        await self._db().execute("UPDATE health_sync_connections SET last_sync_at=? WHERE profile_id=?", (timestamp, profile_id))
+        await self._db().commit()
+
+    async def upsert_health_sync_weight(self, profile_id: int, day: str, weight: float) -> None:
+        await self._db().execute(
+            "INSERT INTO weight_log(profile_id,log_date,weight,source) VALUES (?,?,?,'health_auto_export') "
+            "ON CONFLICT(profile_id,log_date) DO UPDATE SET weight=excluded.weight,source=excluded.source "
+            "WHERE weight_log.source='health_auto_export'", (profile_id, day, weight))
+        await self._db().commit()
+
+    async def upsert_health_sync_workout(self, profile_id: int, external_id: str, day: str, kcal: float) -> None:
+        await self._db().execute(
+            "INSERT INTO health_sync_workouts(profile_id,external_id,log_date,active_kcal) VALUES (?,?,?,?) "
+            "ON CONFLICT(profile_id,external_id) DO UPDATE SET log_date=excluded.log_date,active_kcal=excluded.active_kcal",
+            (profile_id, external_id, day, kcal))
+        await self._db().commit()
+
+    async def refresh_health_sync_workouts(self, profile_id: int, day: str) -> None:
+        row = await (await self._db().execute(
+            "SELECT COUNT(*) AS n,COALESCE(SUM(active_kcal),0) AS kcal FROM health_sync_workouts WHERE profile_id=? AND log_date=?",
+            (profile_id, day))).fetchone()
+        await self._db().execute(
+            "INSERT INTO activity_log(profile_id,log_date,workout_count,workout_calories) VALUES (?,?,?,?) "
+            "ON CONFLICT(profile_id,log_date) DO UPDATE SET workout_count=max(activity_log.workout_count,excluded.workout_count),"
+            "workout_calories=max(activity_log.workout_calories,excluded.workout_calories)",
+            (profile_id, day, row['n'], row['kcal']))
+        await self._db().commit()
 
     async def connect(self) -> None:
         self.conn = await aiosqlite.connect(self.path)
@@ -1127,6 +1208,74 @@ class Database:
             (json.dumps(days, ensure_ascii=False), datetime.now().isoformat(timespec="seconds"), profile_id, plan_id),
         )
         await self._db().commit()
+
+    async def save_week_adaptation(self, profile_id: int, plan_id: int, base_hash: str, input_hash: str, days: list[dict]) -> int:
+        cur = await self._db().execute(
+            "INSERT INTO nutrition_week_adaptations(profile_id,plan_id,base_hash,input_hash,days_json,created_at) VALUES (?,?,?,?,?,?)",
+            (profile_id, plan_id, base_hash, input_hash, json.dumps(days, ensure_ascii=False), datetime.now().isoformat(timespec='seconds')),
+        )
+        await self._db().commit()
+        return int(cur.lastrowid)
+
+    async def week_adaptation(self, profile_id: int, adaptation_id: int):
+        return await (await self._db().execute(
+            "SELECT * FROM nutrition_week_adaptations WHERE profile_id=? AND id=?", (profile_id, adaptation_id),
+        )).fetchone()
+
+    async def apply_week_adaptation(self, profile_id: int, adaptation_id: int, base_hash: str, input_hash: str, today: str, scope: str = 'all') -> bool:
+        import hashlib
+        conn = self._db()
+        try:
+            await conn.execute('BEGIN IMMEDIATE')
+            row = await (await conn.execute(
+                "SELECT a.*,p.days_json AS current_days FROM nutrition_week_adaptations a "
+                "JOIN nutrition_auto_week_plans p ON p.id=a.plan_id AND p.profile_id=a.profile_id "
+                "WHERE a.profile_id=? AND a.id=?", (profile_id, adaptation_id),
+            )).fetchone()
+            if not row or row['base_hash'] != base_hash or row['input_hash'] != input_hash or hashlib.sha256(row['current_days'].encode()).hexdigest() != base_hash:
+                await conn.rollback()
+                return False
+            old = json.loads(row['current_days'])
+            new = json.loads(row['days_json'])
+            if scope not in {'all', 'future', 'today'}:
+                await conn.rollback()
+                return False
+            new = [d for d in new if scope == 'all' or (scope == 'future' and d['date'] > today)
+                   or (scope == 'today' and d['date'] == today)]
+            original = {d['date']: d for d in old}
+            if not new or any(d['date'] not in original or d['date'] < today or original[d['date']].get('applied')
+                   or d.get('applied') for d in new) or len({d['date'] for d in new}) != len(new):
+                await conn.rollback()
+                return False
+            updates = {d['date']: d for d in new}
+            merged = [updates.get(d['date'], d) for d in old]
+            await conn.execute("UPDATE nutrition_auto_week_plans SET days_json=?,updated_at=? WHERE id=? AND profile_id=?",
+                               (json.dumps(merged, ensure_ascii=False), datetime.now().isoformat(timespec='seconds'), row['plan_id'], profile_id))
+            await conn.execute('DELETE FROM nutrition_week_adaptations WHERE id=? AND profile_id=?', (adaptation_id, profile_id))
+            await conn.commit()
+            return True
+        except Exception:
+            await conn.rollback()
+            raise
+
+    async def claim_adaptation_check(self, profile_id: int, day: str) -> bool:
+        cur = await self._db().execute(
+            "INSERT INTO nutrition_adaptation_checks(profile_id,checked_date) VALUES (?,?) "
+            "ON CONFLICT(profile_id) DO UPDATE SET checked_date=excluded.checked_date WHERE checked_date<>excluded.checked_date",
+            (profile_id, day),
+        )
+        await self._db().commit()
+        return cur.rowcount == 1
+
+    async def nutrition_adaptation_candidates(self, day: str):
+        return await (await self._db().execute(
+            "SELECT p.*, a.telegram_id FROM profiles p JOIN telegram_accounts a ON a.telegram_id=p.owner_telegram_id "
+            "AND a.active_profile_id=p.id WHERE p.diet_mode='auto' AND a.access_status='approved' "
+            "AND (a.is_admin=1 OR a.can_manage_diet=1) "
+            "AND EXISTS (SELECT 1 FROM nutrition_auto_week_plans w WHERE w.profile_id=p.id AND w.start_date<=? AND w.end_date>=?) "
+            "AND NOT EXISTS (SELECT 1 FROM nutrition_adaptation_checks c WHERE c.profile_id=p.id AND c.checked_date=?)",
+            (day, day, day),
+        )).fetchall()
 
     async def save_nutrition_plan_draft(self, profile_id: int, diet_type: str, plan_date: str, items: list[dict[str, Any]], totals: dict[str, float], targets: dict[str, float]) -> int:
         cur = await self._db().execute(

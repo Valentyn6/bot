@@ -346,10 +346,15 @@ class TestWeeklyActivity:
 
         assert not is_profile_training_day(profile, {"workout_calories": 250}, date(2026, 10, 12))
 
-    def test_unscheduled_split_profile_keeps_activity_autodetection(self):
+    def test_auto_menu_uses_schedule_without_workout_record(self):
+        profile = {"diet_mode": "auto", "training_weekdays": "[0, 3]"}
+        assert is_profile_training_day(profile, {"active_calories": 800, "workout_calories": 0}, date(2026, 10, 12))
+        assert not is_profile_training_day(profile, {"active_calories": 800, "workout_calories": 300}, date(2026, 10, 13))
+
+    def test_unscheduled_split_profile_uses_rest_until_days_are_selected(self):
         profile = {"diet_mode": "split", "training_weekdays": None}
 
-        assert is_profile_training_day(profile, {"workout_calories": 250}, date(2026, 10, 12))
+        assert not is_profile_training_day(profile, {"workout_calories": 250}, date(2026, 10, 12))
         assert not is_profile_training_day(profile, None, date(2026, 10, 12))
 
     def test_single_diet_ignores_training_schedule_and_activity(self):

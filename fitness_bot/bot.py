@@ -25,7 +25,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Document, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .calculations import calculate_targets, food_totals, is_profile_training_day, is_training_day, normalize_date, parse_number, weekly_activity, weekly_activity_by_day_type, weight_stats
+from .calculations import calculate_targets, food_totals, is_profile_training_day, normalize_date, parse_number, weekly_activity, weight_stats
 from .charts import activity_chart, weight_chart
 from .chart_delivery import remove_last_graph, send_graph
 from .reminder_delivery import deliver_reminder
@@ -34,6 +34,8 @@ from .config import Settings
 from .db import Database
 from .backup import BackupError, make_backup_archive, read_backup_archive
 from .import_health import ImportErrorMessage, parse_food_database, parse_health_export
+from .health_sync import create_app as health_sync_app, new_token, token_digest, utc_stamp
+from aiohttp import web
 from .insights import sleep_patterns, training_progress
 from .personal_coach import EXPERIMENTS, experiment_result, recommendation
 from .nutrition_planner import FoodOption, MealFoodRule, MealOption, PlanResult, MEAL_LABELS, generate_day_plan, rotate_grains_by_date
@@ -59,6 +61,7 @@ router = Router()
 db: Database
 admin_id = 0
 backup_encryption_key = ""
+health_sync_public_url = ""
 maintenance_mode = False
 active_requests = 0
 maintenance_changed: asyncio.Event | None = None
@@ -263,9 +266,9 @@ async def source_values(profile, diet_type: str | None = None, as_of_date: date 
                 == (selected_type == DIET_TRAINING)
             ]
         except (TypeError, ValueError):
-            matching_days = [row for row in activities if is_training_day(row) == (selected_type == DIET_TRAINING)]
+            matching_days = []
     else:
-        matching_days = [row for row in activities if is_training_day(row) == (selected_type == DIET_TRAINING)]
+        matching_days = []
     activity = weekly_activity(matching_days) if matching_days else weekly_activity(activities)
     warning = ""
     if not weights and not activities:
@@ -1119,11 +1122,14 @@ async def nutrition_auto_bounds_received(message: Message, state: FSMContext) ->
 
 async def generate_custom_nutrition_day(
     profile, owner_id: int, plan_date: date, *, data_as_of_date: date | None = None,
+    remaining_targets: dict | None = None, completed_meals: set[str] | None = None,
 ):
     meals = await db.nutrition_auto_meals(profile["id"])
     rows = [row for row in await db.nutrition_auto_rules(profile["id"], owner_id) if row["enabled"]]
     grouped: dict[int, dict[str, Any]] = {}
     for row in rows:
+        if completed_meals and row['meal_key'] in completed_meals:
+            continue
         food_id = int(row["food_id"])
         item = grouped.setdefault(food_id, {"row": row, "rules": []})
         item["rules"].append(MealFoodRule(
@@ -1141,7 +1147,7 @@ async def generate_custom_nutrition_day(
     foods = rotate_grains_by_date(foods, plan_date)
     meal_options = [
         MealOption(key=row["meal_key"], calorie_share=1, required=True, label=row["name"])
-        for row in meals
+        for row in meals if not completed_meals or row['meal_key'] not in completed_meals
     ]
     activity = await db.activity_on_date(profile["id"], plan_date.isoformat())
     diet_type = DIET_TRAINING if is_profile_training_day(profile, activity, plan_date) else DIET_REST
@@ -1153,7 +1159,9 @@ async def generate_custom_nutrition_day(
         "calories": float(calculated["total"]), "protein": float(calculated["protein"]),
         "fat": float(calculated["fat"]), "carbs": float(calculated["carbs"]),
     }
-    if not meals:
+    if remaining_targets is not None:
+        targets = remaining_targets
+    if not meal_options:
         result = PlanResult("infeasible", message="Спочатку створіть хоча б один прийом їжі.")
     else:
         result = await solve_nutrition_plan(
@@ -1189,12 +1197,13 @@ async def custom_nutrition_settings_hash(profile, owner_id: int) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
+async def week_adaptation_inputs(profile, owner_id: int, plan_row):
+    """Snapshot current targets and manual entries; never modify the saved plan."""
     today = local_today()
     days = json.loads(plan_row["days_json"])
     settings_hash = await custom_nutrition_settings_hash(profile, owner_id)
-    changed = 0
-    for index, old in enumerate(days):
+    contexts = {}
+    for old in days:
         plan_date = date.fromisoformat(old["date"])
         if plan_date < today or old.get("applied"):
             continue
@@ -1206,34 +1215,259 @@ async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
             "calories": float(calculated["total"]), "protein": float(calculated["protein"]),
             "fat": float(calculated["fat"]), "carbs": float(calculated["carbs"]),
         }
-        old_targets = old.get("targets") or {}
-        settings_changed = old.get("settings_hash") != settings_hash
-        if not settings_changed and diet_type == old["diet_type"] and all(abs(targets[key] - float(old_targets.get(key, 0))) < 0.5 for key in targets):
+        manual = []
+        if plan_date == today:
+            entries = [dict(r) for kind in (DIET_REST, DIET_TRAINING)
+                       for r in await db.food_day(profile['id'], today.isoformat(), kind)]
+            # A previously applied generated menu must never be overwritten by adaptation.
+            if any(r['source_plan_id'] is not None for r in entries):
+                continue
+            manual = entries
+        contexts[old['date']] = {'diet_type': diet_type, 'targets': targets, 'manual': manual}
+    # Only fields relevant to the generated menu participate in the fingerprint.
+    fingerprint = {'settings': settings_hash, 'days': contexts, 'date': today.isoformat()}
+    encoded = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    return contexts, settings_hash, hashlib.sha256(encoded).hexdigest()
+
+
+def week_adaptation_needed(days, contexts, settings_hash):
+    for old in days:
+        ctx = contexts.get(old['date'])
+        if not ctx:
             continue
-        result, targets, warning, meals, diet_type = await generate_custom_nutrition_day(
-            profile, owner_id, plan_date, data_as_of_date=today,
+        if old.get('settings_hash') != settings_hash or old.get('diet_type') != ctx['diet_type']:
+            return True
+        if any(abs(float(v) - float((old.get('targets') or {}).get(k, 0))) >= .5 for k, v in ctx['targets'].items()):
+            return True
+        manual_hash = hashlib.sha256(json.dumps(ctx['manual'], ensure_ascii=False, sort_keys=True).encode()).hexdigest() if ctx['manual'] else None
+        if old.get('manual_hash') != manual_hash:
+            return True
+    return False
+
+
+def nutrition_manual_hash(rows):
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest() if rows else None
+
+
+async def build_week_adaptation(profile, owner_id: int, plan_row, contexts, settings_hash):
+    today = local_today()
+    days = json.loads(plan_row['days_json'])
+    meals = await db.nutrition_auto_meals(profile['id'])
+    meal_keys = {m['name'].casefold(): m['meal_key'] for m in meals}
+    updates, skipped = [], []
+    for old in days:
+        ctx = contexts.get(old['date'])
+        if not ctx or not week_adaptation_needed([old], contexts, settings_hash):
+            continue
+        plan_date = date.fromisoformat(old['date'])
+        targets = ctx['targets']
+        manual = ctx['manual']
+        completed = {meal_keys.get(r['meal'].casefold(), r['meal']) for r in manual}
+        # Treat a meal with manual entries as already logged; leave it untouched.
+        if manual:
+            consumed = food_totals(manual)
+            remaining = {k: max(0.0, targets[k] - consumed[k]) for k in targets}
+        else:
+            remaining = None
+        if completed and all(m['meal_key'] in completed for m in meals):
+            skipped.append(old['date'])
+            continue
+        result, _, warning, _, diet_type = await generate_custom_nutrition_day(
+            profile, owner_id, plan_date, data_as_of_date=today, remaining_targets=remaining, completed_meals=completed,
         )
         if result.status not in {"optimal", "feasible"} or not result.items or not result.totals:
             logging.warning("Could not refresh custom nutrition plan for profile %s on %s: %s", profile["id"], plan_date, result.message)
+            skipped.append(old['date'])
             continue
-        days[index] = {
+        totals = dict(result.totals)
+        new_day = {
             "date": old["date"], "diet_type": diet_type, "applied": False, "settings_hash": settings_hash,
             "items": [{"product_id": item.product_id, "name": item.name, "meal_key": item.meal, "meal_name": item.meal_label, "quantity": item.quantity, "unit": item.unit, "weight_basis": item.weight_basis} for item in result.items],
-            "totals": result.totals, "targets": result.targets or targets, "warning": warning,
+            "totals": totals, "targets": targets, "warning": warning,
         }
-        changed += 1
-    if changed:
-        await db.update_nutrition_auto_week_plan_days(profile["id"], int(plan_row["id"]), days)
-        plan_row = await db.nutrition_auto_week_plan(profile["id"], int(plan_row["id"]))
-    return plan_row, days, changed
+        if manual:
+            new_day['manual_hash'] = nutrition_manual_hash(manual)
+            new_day['remaining_only'] = True
+            new_day['remaining_totals'] = totals
+            new_day['totals'] = {k: round(totals[k] + consumed[k], 1) for k in totals}
+        updates.append(new_day)
+    return updates, skipped
 
 
-def custom_nutrition_week_screen(plan_row, days: list[dict], refreshed: int = 0):
+def week_base_hash(plan_row):
+    return hashlib.sha256(plan_row['days_json'].encode()).hexdigest()
+
+
+async def refresh_custom_nutrition_week(profile, owner_id: int, plan_row):
+    """Opening a plan or shopping list must not silently change the plan."""
+    days = json.loads(plan_row['days_json'])
+    return plan_row, days, 0
+
+
+def adaptation_preview(old_days, updates, skipped):
+    old = {d['date']: d for d in old_days}
+    lines = ['🔄 <b>Перегляд адаптації</b>', '']
+    for day in updates:
+        previous = old[day['date']]
+        before = float((previous.get('targets') or {}).get('calories', 0))
+        after = float(day['targets']['calories'])
+        suffix = ' · лише залишок дня' if day.get('remaining_only') else ''
+        target = day['targets']
+        lines.append(f"• {date.fromisoformat(day['date']):%d.%m} · ціль {before:.0f} → {after:.0f} ккал{suffix}\n"
+                     f"  Б {target['protein']:.0f} · Ж {target['fat']:.0f} · В {target['carbs']:.0f} г")
+    if skipped:
+        lines.append('\nБез змін через відсутність допустимого меню або вже внесені прийоми їжі · ' + ', '.join(skipped))
+    lines.append('\nФактичний щоденник залишиться без змін. Перевір меню перед підтвердженням.')
+    return '\n'.join(lines)
+
+
+@router.callback_query(F.data.startswith('nutrition:auto:adapt:preview:'))
+async def nutrition_adapt_preview(callback: CallbackQuery) -> None:
+    if not await nutrition_planner_access(callback):
+        return
+    try:
+        plan_id = int(callback.data.rsplit(':', 1)[1])
+    except ValueError:
+        await callback.answer('Некоректний план.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    plan = await db.nutrition_auto_week_plan(profile['id'], plan_id)
+    if not plan:
+        await callback.answer('План не знайдено.', show_alert=True)
+        return
+    owner = await db.food_owner(callback.from_user.id)
+    contexts, settings_hash, input_hash = await week_adaptation_inputs(profile, owner, plan)
+    days = json.loads(plan['days_json'])
+    if not week_adaptation_needed(days, contexts, settings_hash):
+        await callback.answer('Цілі й налаштування не змінилися.', show_alert=True)
+        return
+    await callback.answer('Готую перегляд…')
+    updates, skipped = await build_week_adaptation(profile, owner, plan, contexts, settings_hash)
+    if not updates:
+        await callback.message.edit_text(adaptation_preview(days, updates, skipped), parse_mode='HTML',
+            reply_markup=buttons([[('← До плану', f'nutrition:auto:week:view:{plan_id}')]]))
+        return
+    aid = await db.save_week_adaptation(profile['id'], plan_id, week_base_hash(plan), input_hash, updates)
+    await callback.message.edit_text(adaptation_preview(days, updates, skipped), parse_mode='HTML',
+                                     reply_markup=adaptation_actions(aid, plan_id, updates))
+
+
+def adaptation_actions(aid, plan_id, updates):
+    rows = [[('✅ Застосувати всі зміни', f'nutrition:adapt:apply:{aid}:all')]]
+    if any(d['date'] > local_today().isoformat() for d in updates):
+        rows.append([('📅 Лише майбутні дні', f'nutrition:adapt:apply:{aid}:future')])
+    if any(d['date'] == local_today().isoformat() for d in updates):
+        rows.append([('🍽 Лише сьогодні', f'nutrition:adapt:apply:{aid}:today')])
+    rows.append([('👀 Переглянути меню', f'nutrition:adapt:days:{aid}')])
+    rows.append([('❌ Залишити як є', f'nutrition:auto:week:view:{plan_id}')])
+    return buttons(rows)
+
+
+@router.callback_query(F.data.startswith('nutrition:adapt:days:'))
+async def nutrition_adapt_days(callback: CallbackQuery) -> None:
+    if not await nutrition_planner_access(callback):
+        return
+    aid = int(callback.data.rsplit(':', 1)[1])
+    profile = await account_profile(callback.from_user.id)
+    row = await db.week_adaptation(profile['id'], aid)
+    if not row:
+        await callback.answer('Перегляд застарів.', show_alert=True)
+        return
+    days = json.loads(row['days_json'])
+    rows = [[(date.fromisoformat(d['date']).strftime('%d.%m') + (' · залишок дня' if d.get('remaining_only') else ''),
+              f'nutrition:adapt:day:{aid}:{i}')] for i, d in enumerate(days)]
+    rows.append([('← До підтвердження', f'nutrition:adapt:review:{aid}')])
+    await callback.message.edit_text('👀 <b>Запропоноване меню</b>\nОберіть день для перегляду.', parse_mode='HTML', reply_markup=buttons(rows))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('nutrition:adapt:day:'))
+async def nutrition_adapt_day(callback: CallbackQuery) -> None:
+    if not await nutrition_planner_access(callback):
+        return
+    try:
+        _, _, _, aid, index = callback.data.split(':')
+        aid, index = int(aid), int(index)
+        if index < 0:
+            raise ValueError
+    except ValueError:
+        await callback.answer('Некоректний день.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    row = await db.week_adaptation(profile['id'], aid)
+    days = json.loads(row['days_json']) if row else []
+    if index >= len(days):
+        await callback.answer('Перегляд застарів.', show_alert=True)
+        return
+    day = days[index]
+    lines = [f"👀 <b>Меню · {date.fromisoformat(day['date']):%d.%m}</b>"]
+    if day.get('remaining_only'):
+        lines.append('Лише невнесені прийоми їжі.')
+    last_meal = None
+    for item in day['items']:
+        meal = item.get('meal_name') or item.get('meal_key')
+        if meal != last_meal:
+            lines.extend(('', f'<b>{escape(meal)}</b>'))
+            last_meal = meal
+        lines.append(f"• {escape(item['name'])} — {float(item['quantity']):g} {escape(item['unit'])}")
+    await callback.message.edit_text('\n'.join(lines), parse_mode='HTML', reply_markup=buttons([
+        [('← До днів', f'nutrition:adapt:days:{aid}')]]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('nutrition:adapt:review:'))
+async def nutrition_adapt_review(callback: CallbackQuery) -> None:
+    if not await nutrition_planner_access(callback):
+        return
+    aid = int(callback.data.rsplit(':', 1)[1])
+    profile = await account_profile(callback.from_user.id)
+    row = await db.week_adaptation(profile['id'], aid)
+    plan = await db.nutrition_auto_week_plan(profile['id'], row['plan_id']) if row else None
+    if not plan:
+        await callback.answer('Перегляд застарів.', show_alert=True)
+        return
+    updates = json.loads(row['days_json'])
+    await callback.message.edit_text(adaptation_preview(json.loads(plan['days_json']), updates, []), parse_mode='HTML',
+                                     reply_markup=adaptation_actions(aid, row['plan_id'], updates))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('nutrition:adapt:apply:'))
+async def nutrition_adapt_apply(callback: CallbackQuery) -> None:
+    if not await nutrition_planner_access(callback):
+        return
+    try:
+        _, _, _, aid, scope = callback.data.split(':')
+        aid = int(aid)
+        if scope not in {'all', 'future', 'today'}:
+            raise ValueError
+    except ValueError:
+        await callback.answer('Некоректна дія.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    row = await db.week_adaptation(profile['id'], aid)
+    plan = await db.nutrition_auto_week_plan(profile['id'], row['plan_id']) if row else None
+    if not plan:
+        await callback.answer('Перегляд застарів.', show_alert=True)
+        return
+    _, _, input_hash = await week_adaptation_inputs(profile, await db.food_owner(callback.from_user.id), plan)
+    if not await db.apply_week_adaptation(profile['id'], aid, week_base_hash(plan), input_hash, local_today().isoformat(), scope):
+        await callback.answer('Дані змінилися. Відкрийте новий перегляд.', show_alert=True)
+        return
+    await callback.answer('План оновлено.')
+    plan = await db.nutrition_auto_week_plan(profile['id'], row['plan_id'])
+    text, markup = custom_nutrition_week_screen(plan, json.loads(plan['days_json']))
+    await callback.message.edit_text(text, parse_mode='HTML', reply_markup=markup)
+
+
+def custom_nutrition_week_screen(plan_row, days: list[dict], refreshed: int = 0, needs_adaptation: bool = False):
     start = date.fromisoformat(plan_row["start_date"])
     end = date.fromisoformat(plan_row["end_date"])
     lines = [f"🗓 <b>План раціону · {start.strftime('%d.%m')}–{end.strftime('%d.%m.%Y')}</b>"]
     if refreshed:
         lines.append(f"\nМайбутні дні оновлено за новими цілями: {refreshed}.")
+    if needs_adaptation:
+        lines.append("\n💡 Цілі або налаштування змінилися. Можна переглянути адаптацію.")
     rows = []
     for day in days:
         current = date.fromisoformat(day["date"])
@@ -1246,6 +1480,7 @@ def custom_nutrition_week_screen(plan_row, days: list[dict], refreshed: int = 0)
         )
         rows.append([(f"{WEEKDAY_LABELS[current.weekday()]} {current.strftime('%d.%m')} · {label}", f"nutrition:auto:week:day:{plan_row['id']}:{current.isoformat()}")])
     rows.extend([
+        [('🔄 Адаптувати план', f"nutrition:auto:adapt:preview:{plan_row['id']}")],
         [("🔄 Перегенерувати тиждень", "nutrition:auto:week:generate")],
         [("← До автоматичного раціону", "nutrition:auto:menu")],
     ])
@@ -1260,6 +1495,8 @@ def custom_nutrition_week_day_screen(plan_id: int, day: dict):
         f"🗓 <b>{WEEKDAY_LABELS[current.weekday()]} · {current.strftime('%d.%m.%Y')}</b>",
         f"{kind.capitalize()} день · цілі {float(targets.get('calories', 0)):.0f} ккал · меню {float(totals.get('calories', 0)):.0f} ккал",
     ]
+    if day.get('remaining_only'):
+        lines.append('Показано невнесені прийоми їжі. Підсумок враховує також уже записане.')
     grouped: dict[str, list[dict]] = {}
     for item in day.get("items", []):
         grouped.setdefault(item.get("meal_name") or item.get("meal_key") or "Прийом їжі", []).append(item)
@@ -1340,8 +1577,10 @@ async def nutrition_auto_week_view(callback: CallbackQuery) -> None:
     if not plan_row:
         await callback.answer("План не знайдено.", show_alert=True)
         return
-    plan_row, days, refreshed = await refresh_custom_nutrition_week(profile, await db.food_owner(callback.from_user.id), plan_row)
-    text, markup = custom_nutrition_week_screen(plan_row, days, refreshed)
+    owner = await db.food_owner(callback.from_user.id)
+    plan_row, days, refreshed = await refresh_custom_nutrition_week(profile, owner, plan_row)
+    contexts, settings_hash, _ = await week_adaptation_inputs(profile, owner, plan_row)
+    text, markup = custom_nutrition_week_screen(plan_row, days, refreshed, week_adaptation_needed(days, contexts, settings_hash))
     await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
 
@@ -1434,8 +1673,13 @@ async def nutrition_auto_week_apply_day(callback: CallbackQuery) -> None:
     if day_text != local_today().isoformat() or day.get("applied"):
         await callback.answer("Додати можна лише сьогоднішній план і тільки один раз.", show_alert=True)
         return
+    entries = [dict(r) for kind in (DIET_REST, DIET_TRAINING)
+               for r in await db.food_day(profile['id'], day_text, kind)]
+    if any(r['source_plan_id'] is not None for r in entries) or day.get('manual_hash') != nutrition_manual_hash(entries):
+        await callback.answer("Щоденник змінився. Спочатку адаптуйте план до внесених продуктів.", show_alert=True)
+        return
     items = [{"product_id": item["product_id"], "meal": item.get("meal_name") or item.get("meal_key"), "quantity": item["quantity"], "unit": item["unit"]} for item in day["items"]]
-    draft_id = await db.save_nutrition_plan_draft(profile["id"], day["diet_type"], day_text, items, day["totals"], day["targets"])
+    draft_id = await db.save_nutrition_plan_draft(profile["id"], day["diet_type"], day_text, items, day.get("remaining_totals", day["totals"]), day["targets"])
     try:
         applied = await db.apply_nutrition_plan_draft(profile["id"], draft_id, local_today().isoformat())
     except Exception:
@@ -3107,7 +3351,7 @@ def training_days_keyboard(profile) -> InlineKeyboardMarkup:
         f"dietdays:toggle:{day}",
     )] for day, label in enumerate(WEEKDAY_LABELS)]
     rows.extend([
-        [("🤖 Автовизначення за активністю", "dietdays:auto")],
+        [("▫️ Очистити дні", "dietdays:clear")],
         [("✅ Готово", "dietdays:done")],
     ])
     return buttons(rows)
@@ -3116,7 +3360,7 @@ def training_days_keyboard(profile) -> InlineKeyboardMarkup:
 def training_days_text(profile) -> str:
     selected = saved_training_weekdays(profile)
     if selected is None:
-        current = "Зараз: автовизначення за записом тренування."
+        current = "Зараз: дні не налаштовані; використовується звичайний раціон."
     elif selected:
         current = "Зараз: " + ", ".join(WEEKDAY_LABELS[day] for day in selected) + "."
     else:
@@ -3128,6 +3372,8 @@ def training_days_text(profile) -> str:
     return (
         "🗓 <b>Дні тренувань</b>\n\n"
         f"Оберіть дні тижня. {instruction}\n\n"
+        "Імпортовані активні калорії вже враховують тренування. "
+        "Розклад визначає тип дня вручну.\n\n"
         f"{current}\n\nНатискайте на день, щоб увімкнути або вимкнути його."
     )
 
@@ -3165,7 +3411,7 @@ async def profile_callback(callback: CallbackQuery) -> None:
     if profile["diet_mode"] in {"split", "auto"}:
         selected = saved_training_weekdays(profile)
         if selected is None:
-            text += "\n🗓 Дні тренувань: автовизначення за активністю"
+            text += "\n🗓 Дні тренувань: не налаштовані"
         else:
             days = ", ".join(WEEKDAY_LABELS[day] for day in selected) if selected else "не вибрано"
             text += f"\n🗓 Дні тренувань: {days}"
@@ -3211,7 +3457,7 @@ async def training_days_toggle(callback: CallbackQuery) -> None:
     await callback.answer("Збережено")
 
 
-@router.callback_query(F.data == "dietdays:auto")
+@router.callback_query(F.data.in_({"dietdays:auto", "dietdays:clear"}))
 async def training_days_auto(callback: CallbackQuery) -> None:
     if await access_denied(callback):
         return
@@ -3219,10 +3465,10 @@ async def training_days_auto(callback: CallbackQuery) -> None:
     if profile["diet_mode"] not in {"split", "auto"}:
         await callback.answer("Налаштування доступне в режимах «Два раціони» та «Автоматичне меню».", show_alert=True)
         return
-    await db.update_profile(profile["id"], training_weekdays=None)
+    await db.update_profile(profile["id"], training_weekdays="[]")
     profile = await account_profile(callback.from_user.id)
     await callback.message.edit_text(training_days_text(profile), reply_markup=training_days_keyboard(profile), parse_mode="HTML")
-    await callback.answer("Автовизначення увімкнено")
+    await callback.answer("Дні очищено")
 
 
 @router.callback_query(F.data == "dietdays:done")
@@ -3872,15 +4118,14 @@ async def health_callback(callback: CallbackQuery) -> None:
         activities = await db.activities(profile["id"], 7)
         weights = await db.weights(profile["id"])
         sleeps = await db.sleeps(profile["id"], 7)
-        averages = weekly_activity_by_day_type(activities)
         lines = ["🩺 <b>Здоровʼя за останні 7 днів</b>"]
         if weights:
             lines.append(f"⚖️ Остання вага: {weights[-1]['weight']:g} кг")
         if activities:
-            matching_rest = [row for row in activities if not is_training_day(row)]
-            matching_training = [row for row in activities if is_training_day(row)]
-            activity_rest = averages["rest"] if matching_rest else weekly_activity(activities)
-            activity_training = averages["training"] if matching_training else weekly_activity(activities)
+            matching_rest = [row for row in activities if not is_profile_training_day(profile, row, date.fromisoformat(row["log_date"]))]
+            matching_training = [row for row in activities if is_profile_training_day(profile, row, date.fromisoformat(row["log_date"]))]
+            activity_rest = weekly_activity(matching_rest) if matching_rest else weekly_activity(activities)
+            activity_training = weekly_activity(matching_training) if matching_training else weekly_activity(activities)
             lines.extend([
                 f"👣 Середні кроки: {sum(row['steps'] for row in activities) / len(activities):.0f}/день",
                 f"🔥 Активність у звичайний день: {activity_rest:.0f} ккал",
@@ -3899,9 +4144,81 @@ async def health_callback(callback: CallbackQuery) -> None:
     await callback.message.edit_text(text, reply_markup=buttons([
         [('✍️ Додати активність', 'health:activity:add')],
         [('📥 Імпорт Health Export', 'import')],
+        [('📲 Синхронізація Health Auto Export', 'health:sync')],
         [('📈 Графіки', 'charts')],
         [('← До спорту і раціону', 'sport:menu')],
     ]), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data == 'health:sync')
+async def health_sync_menu(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    if callback.message.chat.type != 'private':
+        await callback.answer('Відкрийте особистий чат із ботом.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    if profile['owner_telegram_id'] != callback.from_user.id:
+        await callback.answer('Підключення налаштовує власник профілю.', show_alert=True)
+        return
+    connection = await db.health_sync_connection(profile['id'])
+    status = 'Підключено' if connection else 'Не підключено'
+    last = connection['last_sync_at'] if connection else None
+    text = f'📲 <b>Health Auto Export</b>\n\nСтатус · {status}'
+    if last:
+        text += f'\nОстання синхронізація (UTC) · {escape(last)}'
+    if not health_sync_public_url:
+        text += '\n\nПриймання на сервері ще не налаштоване.'
+    rows = []
+    if health_sync_public_url:
+        rows.append([('🔑 Створити новий ключ' if connection else '🔗 Підключити', 'health:sync:issue')])
+    if connection:
+        rows.append([('🔌 Відключити', 'health:sync:disconnect')])
+    rows.append([('← До здоров’я', 'health')])
+    await callback.message.edit_text(text, parse_mode='HTML', reply_markup=buttons(rows))
+    await callback.answer()
+
+
+@router.callback_query(F.data == 'health:sync:issue')
+async def health_sync_issue(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    if callback.message.chat.type != 'private' or not health_sync_public_url:
+        await callback.answer('Підключення недоступне.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    if profile['owner_telegram_id'] != callback.from_user.id:
+        await callback.answer('Підключення налаштовує власник профілю.', show_alert=True)
+        return
+    token = new_token()
+    await db.set_health_sync_token(profile['id'], token_digest(token), utc_stamp())
+    await callback.message.answer(
+        '🔗 <b>Налаштування Health Auto Export</b>\n\n'
+        f'URL\n<code>{escape(health_sync_public_url)}/health/auto-export</code>\n\n'
+        'Заголовок Key\n<code>Authorization</code>\n\n'
+        f'Заголовок Value\n<code>Bearer {token}</code>\n\n'
+        'Увімкніть JSON, Health Metrics, Summarize Data та групування за день. '
+        'Для тренувань створіть окрему автоматизацію Workouts з тим самим URL і заголовком. '
+        'Новий ключ вимикає попередній. Не передавайте ключ іншим.',
+        parse_mode='HTML', reply_markup=buttons([[('← До синхронізації', 'health:sync')]]))
+    await callback.answer('Ключ створено.')
+
+
+@router.callback_query(F.data == 'health:sync:disconnect')
+async def health_sync_disconnect(callback: CallbackQuery) -> None:
+    if await access_denied(callback):
+        return
+    if callback.message.chat.type != 'private':
+        await callback.answer('Відкрийте особистий чат із ботом.', show_alert=True)
+        return
+    profile = await account_profile(callback.from_user.id)
+    if profile['owner_telegram_id'] != callback.from_user.id:
+        await callback.answer('Підключення налаштовує власник профілю.', show_alert=True)
+        return
+    await db.disconnect_health_sync(profile['id'])
+    await callback.message.edit_text('🔌 Синхронізацію відключено. Збережені дані залишилися.',
+                                     reply_markup=buttons([[('← До синхронізації', 'health:sync')]]))
     await callback.answer()
 
 
@@ -4043,18 +4360,10 @@ async def document_handler(message: Message, state: FSMContext, bot: Bot) -> Non
         f"😴 Зведень сну: {len(parsed['sleeps'])}\n\n"
         "За дні, які вже були в базі, значення активності та тривалості сну об’єднані через максимум."
     )
-    today = next((item for item in parsed["activities"] if item["log_date"] == local_today().isoformat()), None)
-    if today:
-        await state.set_state(InputFlow.import_workout)
-        await message.answer(
-            f"{import_summary}\n\n"
-            f"Сьогодні: {today['steps']:.0f} кроків · {today['active_calories']:.0f} активних ккал.\n"
-            "Введіть калорії тренування або 0, якщо тренування не було:",
-            parse_mode="HTML",
-            reply_markup=buttons([[('Пропустити', 'import_workout:skip')]]),
-        )
-    else:
-        await message.answer(import_summary, reply_markup=await sport_markup(message.from_user.id), parse_mode="HTML")
+    await message.answer(
+        import_summary + "\n\nДні тренувань задаються у профілі. Активні калорії вже включають тренування.",
+        reply_markup=await sport_markup(message.from_user.id), parse_mode="HTML",
+    )
 
 
 @router.message(InputFlow.import_workout)
@@ -4155,15 +4464,6 @@ async def reminder_loop(bot: Bot) -> None:
     last_checked_minute: str | None = None
     while True:
         schedule = await db.backup_schedule()
-        coach_enabled = await (await db._db().execute(
-            'SELECT 1 FROM personal_recommendations WHERE send_time IS NOT NULL LIMIT 1')).fetchone()
-        if await db.active_daily_summary_count() == 0 and await db.active_habit_reminder_count() == 0 and schedule["frequency"] == "off" and not coach_enabled:
-            if reminder_wakeup is None:
-                await asyncio.sleep(3600)
-            else:
-                await reminder_wakeup.wait()
-                reminder_wakeup.clear()
-            continue
         now = datetime.now(kyiv)
         minute_key = now.strftime("%Y-%m-%d %H:%M")
         if minute_key != last_checked_minute:
@@ -4171,6 +4471,31 @@ async def reminder_loop(bot: Bot) -> None:
             local_date = now.date().isoformat()
             time_value = now.strftime("%H:%M")
             await maybe_send_scheduled_backup(bot, now, schedule)
+            if time_value >= '09:00':
+                try:
+                    candidates = await db.nutrition_adaptation_candidates(local_date)
+                except Exception:
+                    logging.exception('Could not check nutrition adaptation candidates')
+                    candidates = []
+                for profile in candidates:
+                    try:
+                        plan = await db.nutrition_auto_week_plan_for_date(profile['id'], local_date)
+                        if not plan:
+                            continue
+                        contexts, settings_hash, _ = await week_adaptation_inputs(profile, profile['owner_telegram_id'], plan)
+                        needed = week_adaptation_needed(json.loads(plan['days_json']), contexts, settings_hash)
+                        if not await db.claim_adaptation_check(profile['id'], local_date) or not needed:
+                            continue
+                        outcome = await deliver_reminder(lambda: bot.send_message(
+                            int(profile['telegram_id']),
+                            '🍽 <b>План раціону можна оновити</b>\n\nЦілі або налаштування змінилися. Перегляньте запропоновані зміни перед застосуванням.',
+                            parse_mode='HTML', disable_notification=False,
+                            reply_markup=buttons([[('🔄 Переглянути адаптацію', f"nutrition:auto:adapt:preview:{plan['id']}")]]),
+                        ))
+                        if outcome != 'sent':
+                            logging.warning('Nutrition adaptation notification delivery %s for profile %s', outcome, profile['id'])
+                    except Exception:
+                        logging.exception('Could not check nutrition adaptation for profile %s', profile['id'])
             try:
                 user_ids = await db.due_daily_summary_users(time_value, local_date)
             except Exception:
@@ -4292,16 +4617,22 @@ async def maybe_send_scheduled_backup(bot: Bot, now: datetime, schedule) -> None
 
 
 async def main() -> None:
-    global db, admin_id, reminder_wakeup, backup_encryption_key, maintenance_changed
+    global db, admin_id, reminder_wakeup, backup_encryption_key, maintenance_changed, health_sync_public_url
     settings = Settings.from_env()
     backup_encryption_key = settings.backup_encryption_key
+    health_sync_public_url = settings.health_sync_public_url
     setup_logging(settings.log_level)
     logger = logging.getLogger(__name__)
     db = Database(settings.database_path)
     bot: Bot | None = None
     reminder_task: asyncio.Task | None = None
+    health_runner: web.AppRunner | None = None
     try:
         await db.connect()
+        if settings.health_sync_port:
+            health_runner = web.AppRunner(health_sync_app(db), access_log=None)
+            await health_runner.setup()
+            await web.TCPSite(health_runner, "127.0.0.1", settings.health_sync_port).start()
         admin_id = await db.configure_admin(settings.admin_telegram_id)
         if not admin_id:
             raise RuntimeError("Адміністратора не налаштовано. Вкажіть ADMIN_TELEGRAM_ID у .env або відновіть наявний доступ адміністратора у базі.")
@@ -4333,6 +4664,8 @@ async def main() -> None:
             reminder_task.cancel()
             with suppress(asyncio.CancelledError):
                 await reminder_task
+        if health_runner is not None:
+            await health_runner.cleanup()
         await db.close()
         if bot is not None:
             await bot.session.close()

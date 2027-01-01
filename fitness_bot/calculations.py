@@ -109,7 +109,7 @@ def is_training_day(row: Any) -> bool:
 
 
 def is_profile_training_day(profile: Any, activity: Any, day: date) -> bool:
-    """Resolve diet day from a configured weekday schedule or legacy activity data."""
+    """Resolve diet days from the user's weekday schedule."""
     if profile["diet_mode"] not in {"split", "auto"}:
         return False
     schedule = profile["training_weekdays"]
@@ -120,7 +120,7 @@ def is_profile_training_day(profile: Any, activity: Any, day: date) -> bool:
         except (TypeError, ValueError, json.JSONDecodeError):
             # A malformed saved schedule should not crash reports; keep legacy behavior.
             pass
-    return is_training_day(activity) if activity else False
+    return False
 
 
 def weekly_activity_by_day_type(rows: list[Any]) -> dict[str, float]:
