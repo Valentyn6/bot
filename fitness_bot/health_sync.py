@@ -4,11 +4,25 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import secrets
 from datetime import datetime, timezone
 
 from aiohttp import web
 
+METRIC_ALIASES = {
+    "weight_body_mass": "body_mass",
+    "walk_run_distance": "walking_running_distance",
+    "distance_walking_running": "walking_running_distance",
+}
+
+
+def canonical_metric(name) -> str:
+    if not isinstance(name, str):
+        return ""
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+    normalized = normalized.replace("___", "_").replace("__", "_")
+    return METRIC_ALIASES.get(normalized, normalized)
 
 def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -47,17 +61,20 @@ def parse_auto_export(payload: dict) -> dict:
     # Keep per-source sums separate, so phone and watch totals are not added together.
     series = {}
     weights = {}
+    heights = {}
     sleeps = {}
     workouts = {}
-    recognized = False
+    ignored = set()
     for metric in data.get("metrics", []):
         if not isinstance(metric, dict):
             raise ValueError("Некоректна метрика.")
         name, unit, points = metric.get("name"), metric.get("units"), metric.get("data")
+        name = canonical_metric(name)
         if name not in {"step_count", "active_energy", "walking_running_distance", "flights_climbed",
-                        "body_mass", "sleep_analysis"}:
+                        "body_mass", "height", "sleep_analysis"}:
+            if isinstance(name, str):
+                ignored.add(name[:80])
             continue
-        recognized = True
         if not isinstance(points, list):
             raise ValueError("Некоректні записи метрики.")
         unit = str(unit).lower()
@@ -73,6 +90,14 @@ def parse_auto_export(payload: dict) -> dict:
                 if not 10 <= weight <= 500:
                     raise ValueError("Некоректна вага.")
                 weights[day] = (str(point.get("date")), weight) if day not in weights else max(weights[day], (str(point.get("date")), weight))
+            elif name == "height":
+                factors = {"cm": 1, "m": 100, "in": 2.54, "ft": 30.48}
+                if unit not in factors:
+                    raise ValueError("Непідтримувана одиниця зросту.")
+                height = number(point.get("qty"), 300) * factors[unit]
+                if not 100 <= height <= 250:
+                    raise ValueError("Некоректний зріст.")
+                heights[day] = max(heights.get(day, ("", 0)), (str(point.get("date")), height))
             elif name == "sleep_analysis":
                 if unit not in {"hr", "h", "hours", "hour"} or "totalSleep" not in point:
                     raise ValueError("Для сну увімкніть Summarize Data, групування за день, одиниці hr.")
@@ -93,11 +118,18 @@ def parse_auto_export(payload: dict) -> dict:
                 key = (day, name, source)
                 series[key] = series.get(key, 0) + qty
     activities = {}
-    for (day, name, _source), qty in series.items():
+    for (day, name, source), qty in series.items():
         row = activities.setdefault(day, {"log_date": day})
         field = {"step_count": "steps", "active_energy": "active_calories",
                  "walking_running_distance": "distance", "flights_climbed": "floors"}[name]
-        row[field] = max(row.get(field, 0), qty)
+        # Some exports contain a deduplicated total alongside source breakdowns.
+        if source.casefold().strip() in {"total (deduplicated)", "total", "deduplicated total"}:
+            row[field] = qty
+            row.setdefault("_totals", set()).add(field)
+        elif field not in row.get("_totals", set()):
+            row[field] = max(row.get(field, 0), qty)
+    for row in activities.values():
+        row.pop("_totals", None)
     for workout in data.get("workouts", []):
         if not isinstance(workout, dict):
             raise ValueError("Некоректне тренування.")
@@ -111,18 +143,32 @@ def parse_auto_export(payload: dict) -> dict:
             raise ValueError("Непідтримувана одиниця енергії тренування.")
         kcal = number(energy.get("qty", 0), 100000) * {"kcal": 1, "kj": 1 / 4.184, "cal": .001}[unit]
         workouts[str(identifier)] = (day, kcal)
-    if not recognized and not workouts:
+    if not any((activities, weights, heights, sleeps, workouts)):
         raise ValueError("У файлі немає підтримуваних метрик.")
     return {"activities": list(activities.values()), "weights": [(d, v[1]) for d, v in weights.items()],
-            "sleeps": [(d, *v) for d, v in sleeps.items()], "workouts": workouts}
+            "heights": [(d, v[1]) for d, v in heights.items()],
+            "sleeps": [(d, *v) for d, v in sleeps.items()], "workouts": workouts,
+            "ignored": sorted(ignored),
+            "metrics": sorted({name for _, name, _ in series} |
+                              ({"body_mass"} if weights else set()) |
+                              ({"height"} if heights else set()) |
+                              ({"sleep_analysis"} if sleeps else set()))}
 
 
 async def ingest(db, profile_id: int, parsed: dict) -> None:
+    stored_weights = 0
     for activity in parsed["activities"]:
         await db.upsert_activity(profile_id, {"steps": 0, "active_calories": 0, "distance": 0,
                                               "floors": 0, "workout_count": 0, **activity})
     for day, weight in parsed["weights"]:
-        await db.upsert_health_sync_weight(profile_id, day, weight)
+        stored_weights += int(await db.upsert_health_sync_weight(profile_id, day, weight))
+    for day, height in parsed["heights"]:
+        await db.upsert_height(profile_id, day, height, "health_auto_export")
+    if parsed["heights"]:
+        profile = await (await db._db().execute("SELECT manual_mode FROM profiles WHERE id=?", (profile_id,))).fetchone()
+        heights = await db.heights(profile_id)
+        if profile and not profile["manual_mode"] and heights:
+            await db.update_profile(profile_id, height=heights[-1]["height"])
     for day, asleep, awake in parsed["sleeps"]:
         await db.upsert_sleep(profile_id, {"log_date": day, "asleep_sec": asleep, "awake_sec": awake,
                                         "duration_sec": asleep + awake, "avg_heart": None,
@@ -133,7 +179,12 @@ async def ingest(db, profile_id: int, parsed: dict) -> None:
         days.add(day)
     for day in days:
         await db.refresh_health_sync_workouts(profile_id, day)
-    await db.finish_health_sync(profile_id, utc_stamp())
+    summary = {"activity_days": len(parsed["activities"]), "weight_days": stored_weights,
+               "weight_skipped": len(parsed["weights"]) - stored_weights, "height_days": len(parsed["heights"]),
+               "sleep_days": len(parsed["sleeps"]), "workouts": len(parsed["workouts"]),
+               "metrics": parsed["metrics"], "ignored": parsed["ignored"]}
+    await db.finish_health_sync(profile_id, utc_stamp(), summary)
+    return summary
 
 
 def create_app(db) -> web.Application:
@@ -151,10 +202,8 @@ def create_app(db) -> web.Application:
             parsed = parse_auto_export(payload)
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
             return web.json_response({"error": str(exc)[:180]}, status=400)
-        await ingest(db, profile["profile_id"], parsed)
-        return web.json_response({"ok": True, "activity_days": len(parsed["activities"]),
-                                  "weight_days": len(parsed["weights"]), "sleep_days": len(parsed["sleeps"]),
-                                  "workouts": len(parsed["workouts"])})
+        summary = await ingest(db, profile["profile_id"], parsed)
+        return web.json_response({"ok": True, **summary})
 
     app.router.add_post("/health/auto-export", receive)
     return app

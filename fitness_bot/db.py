@@ -273,6 +273,7 @@ CREATE TABLE IF NOT EXISTS health_sync_connections (
     token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     last_sync_at TEXT,
+    last_summary TEXT,
     FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS health_sync_workouts (
@@ -539,7 +540,7 @@ class Database:
 
     async def health_sync_connection(self, profile_id: int):
         return await (await self._db().execute(
-            "SELECT created_at,last_sync_at FROM health_sync_connections WHERE profile_id=?", (profile_id,))).fetchone()
+            "SELECT created_at,last_sync_at,last_summary FROM health_sync_connections WHERE profile_id=?", (profile_id,))).fetchone()
 
     async def health_sync_profile(self, token_hash: str):
         return await (await self._db().execute(
@@ -551,16 +552,20 @@ class Database:
         await self._db().execute("DELETE FROM health_sync_connections WHERE profile_id=?", (profile_id,))
         await self._db().commit()
 
-    async def finish_health_sync(self, profile_id: int, timestamp: str) -> None:
-        await self._db().execute("UPDATE health_sync_connections SET last_sync_at=? WHERE profile_id=?", (timestamp, profile_id))
+    async def finish_health_sync(self, profile_id: int, timestamp: str, summary: dict | None = None) -> None:
+        await self._db().execute("UPDATE health_sync_connections SET last_sync_at=?,last_summary=? WHERE profile_id=?",
+                                 (timestamp, json.dumps(summary or {}, ensure_ascii=False), profile_id))
         await self._db().commit()
 
-    async def upsert_health_sync_weight(self, profile_id: int, day: str, weight: float) -> None:
-        await self._db().execute(
+    async def upsert_health_sync_weight(self, profile_id: int, day: str, weight: float) -> bool:
+        cursor = await self._db().execute(
             "INSERT INTO weight_log(profile_id,log_date,weight,source) VALUES (?,?,?,'health_auto_export') "
             "ON CONFLICT(profile_id,log_date) DO UPDATE SET weight=excluded.weight,source=excluded.source "
-            "WHERE weight_log.source='health_auto_export'", (profile_id, day, weight))
+            "WHERE weight_log.source IN ('health_auto_export','import','health_auto_export_kit') "
+            "OR (weight_log.source='manual' AND weight_log.log_date=?)",
+            (profile_id, day, weight, local_today().isoformat()))
         await self._db().commit()
+        return cursor.rowcount > 0
 
     async def upsert_health_sync_workout(self, profile_id: int, external_id: str, day: str, kcal: float) -> None:
         await self._db().execute(
@@ -584,6 +589,9 @@ class Database:
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA)
+        sync_columns = {row[1] for row in await (await self._db().execute("PRAGMA table_info(health_sync_connections)")).fetchall()}
+        if "last_summary" not in sync_columns:
+            await self._db().execute("ALTER TABLE health_sync_connections ADD COLUMN last_summary TEXT")
         backup_columns = {row[1] for row in await (await self._db().execute("PRAGMA table_info(bot_backup_settings)")).fetchall()}
         if "last_success_key" not in backup_columns:
             await self._db().execute("ALTER TABLE bot_backup_settings ADD COLUMN last_success_key TEXT")

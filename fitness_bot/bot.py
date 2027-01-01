@@ -3987,6 +3987,10 @@ async def weight_callback(callback: CallbackQuery) -> None:
     profile = await account_profile(callback.from_user.id)
     if profile["manual_mode"]:
         text = f"⚖️ Поточна ручна вага: {profile['manual_weight'] or 71} кг\n🎯 Ціль: {profile['target_weight'] or 'не задана'} кг\nІсторія ваги з JSON-експортів не використовується."
+        rows = await db.weights(profile["id"])
+        if rows:
+            text += f"\nОстанній запис у базі: {rows[-1]['weight']:g} кг · {rows[-1]['log_date']}."
+        text += "\nДля використання імпортованої ваги в розрахунках увімкніть авторежим у профілі."
     else:
         rows = await db.weights(profile["id"])
         stats = weight_stats(rows, profile["target_weight"])
@@ -4168,6 +4172,27 @@ async def health_sync_menu(callback: CallbackQuery) -> None:
     text = f'📲 <b>Health Auto Export</b>\n\nСтатус · {status}'
     if last:
         text += f'\nОстання синхронізація (UTC) · {escape(last)}'
+    if connection and connection['last_summary']:
+        summary = json.loads(connection['last_summary'])
+        text += (
+            '\nОстанній запит'
+            f"\n🏃 Днів активності · {summary.get('activity_days', 0)}"
+            f"\n⚖️ Днів ваги · {summary.get('weight_days', 0)}"
+            f"\n📏 Днів зросту · {summary.get('height_days', 0)}"
+            f"\n😴 Днів сну · {summary.get('sleep_days', 0)}"
+            f"\n🏋️ Тренувань · {summary.get('workouts', 0)}"
+        )
+        if summary.get('weight_skipped'):
+            text += f"\nЗбережено вручну за інші дати, пропущено · {summary['weight_skipped']}"
+        if summary.get('metrics'):
+            labels = {'step_count': 'кроки', 'active_energy': 'активні ккал',
+                      'walking_running_distance': 'відстань', 'flights_climbed': 'поверхи',
+                      'body_mass': 'вага', 'height': 'зріст', 'sleep_analysis': 'сон'}
+            text += '\nОтримані показники · ' + escape(', '.join(labels.get(m, m) for m in summary['metrics']))
+        if summary.get('ignored'):
+            text += '\nІнші показники пропущено · ' + str(len(summary['ignored']))
+    if profile['manual_mode']:
+        text += '\n\nУ профілі ввімкнено ручний режим. Для використання імпортованої ваги в розрахунках перемкніть на авторежим.'
     if not health_sync_public_url:
         text += '\n\nПриймання на сервері ще не налаштоване.'
     rows = []
